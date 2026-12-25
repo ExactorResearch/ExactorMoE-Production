@@ -34,6 +34,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Detect system RAM early so auto-detect picks the largest model that fits in RAM
+RAM_GB="$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)"
 
 # Auto-detect GGUF in models/ if not specified (prefer largest model that fits in system RAM)
 if [ -z "$MODEL" ]; then
@@ -57,7 +58,6 @@ if [ -z "$MODEL" ] || [ ! -f "$MODEL" ]; then
 fi
 
 # Auto-tune cache capacity, context, and threads from system RAM + model size
-RAM_GB="$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)"
 MODEL_GB="$(stat -c%s "$MODEL" | awk '{printf "%d", $1/1024/1024/1024}')"
 CORES="$(nproc)"
 THREADS=$(( CORES > 2 ? CORES - 1 : CORES ))
