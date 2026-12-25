@@ -1,5 +1,35 @@
 # ExactorMoE: High-Speed Predictive MoE Expert Prefetching for `llama.cpp`
 
+Does your laptop have 16 GB of RAM and a 4 GB NVIDIA GPU? You can now run a 30B-parameter MoE model (Qwen3-30B-A3B) locally with a 32,000-token context window for coding in your IDE — with zero quality loss.
+
+We just released ExactorMoE v3.1 on top of llama.cpp:
+
+Real speed on an everyday laptop: 10.6–12.0 tok/s generation and 210–255 tok/s prompt prefill (+26% to +46% faster than stock llama.cpp).
+0% quality loss: bit-exact identical output to running the full model in VRAM, with no model retraining.
+What did we build on top of llama.cpp?
+
+Cross-layer expert prediction (EXLT v2 / EXDR, 2.2 MB): predicts in ~1.5 µs which experts the next layer will need before a cache miss occurs.
+Pinned & GPU stream-ordered DMA (cudaHostRegister + demand_done_event): prevents speculative transfers from contending with critical-path misses on the PCIe bus, hiding copies inside the GPU compute window.
+Architecture-agnostic training (MCT1) & zero-config launcher: works across different MoE architectures (validated on both Qwen3-30B-A3B and DeepSeek-Coder-V2-Lite) and auto-tunes to your hardware.
+Does your machine qualify? Try it in minutes:
+
+OS: Ubuntu or Windows with WSL2
+RAM: 15–16 GB or more (32 GB+ unlocks higher quantizations)
+GPU: NVIDIA with 4 GB VRAM or more (tested on RTX 500 Ada 4 GB; CPU-only mode also supported)
+Disk: ~15 GB free for Qwen3-30B-A3B-Q3_K_S (13.3 GB)
+1. Install and launch the local server in 3 commands:
+
+git clone https://github.com/ExactorResearch/ExactorMoE-Production.git && cd ExactorMoE-Production
+./install_ubuntu.sh && ./download_model.sh q3_k_s
+./run_qwen3.sh --server --port 8080
+2. Connect it to your IDE (Cline / Roo Code / Continue):
+
+API Provider: OpenAI Compatible
+Base URL: http://localhost:8080/v1
+API Key: sk-local (any string)
+Model ID: Qwen3-30B-A3B-Q3_K_S.gguf (or qwen3)
+Context Window: 32768
+
 **ExactorMoE** adds an ultra-fast (~1.3–2.5 µs/call), compact (~4.2 MB total) cross-layer expert predictor (**`EXDR`** inverted-index boolean certainty islands + **`EXLT v2`** 3-layer calibrated `int8` logistic transitions) to `llama.cpp` for **true async RAM → VRAM prefetching** (inside `llama_moe_cache`) and **Disk → RAM prefetching** (`posix_madvise` / `PrefetchVirtualMemory`), with **0% quality loss** (lossless routing).
 
 ---
