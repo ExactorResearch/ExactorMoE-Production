@@ -31,11 +31,11 @@ Use code with caution.
 
 2. Connect it to your IDE (Cline / Roo Code / Continue):
 
-• API Provider: OpenAI Compatible
-• Base URL: http://localhost:8080/v1
-• API Key: sk-local (any string)
-• Model ID: Qwen3-30B-A3B-Q3_K_S.gguf (or qwen3)
-• Context Window: 32768
+- API Provider: OpenAI Compatible
+- Base URL: http://localhost:8080/v1
+- API Key: sk-local (any string)
+- Model ID: Qwen3-30B-A3B-Q3_K_S.gguf (or qwen3)
+- Context Window: 32768
 
 ---
 
