@@ -117,8 +117,8 @@ def _fit_logistic(
     vb = np.zeros_like(b)
     lr = 6.0 / np.sqrt(max(d / 128.0, 1.0))
     mu = 0.85
-    inv_n = np.float32(1.0 / n)
-    reg = np.float32(lam / n)
+    inv_n = np.float32(1.0 / max(n, 1))
+    reg = np.float32(lam / max(n, 64))
 
     for _ in range(steps):
         Wn = W + mu * vW

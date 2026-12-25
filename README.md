@@ -67,7 +67,32 @@ Interleaved A-B-A-B runs (`--temp 0 --seed 42 -n 128 --ignore-eos -c 32768 -fa o
   2. **GPU Stream Event Ordering (`demand_done_event` + non-blocking `prefetch_event` wait):** Without explicit stream ordering, `copy_backend` contends with `backend`'s critical-path demand fills on the single PCIe H2D engine — causing a `-1.9%` slowdown (`11.23 → 11.02 tok/s`) despite cutting misses by `-34.7%`. Ordering prefetch DMA strictly *after* `demand_done_event` and tuning `budget=2` (`~410 µs` DMA inside the `~550 µs` GPU compute window) flips this into a consistent **`+7.1%` to `+10.8%`** net speedup with zero prefill regression.
   3. **`EXLT v2` vs `EXDR` Role Separation:** On GPU, **`EXLT v2` alone** is the Pareto-optimal default (`74–76%` precision, `+9.2%` to `+10.8%` speedup), whereas adding `EXDR` adds `+5 GiB` of lower-precision speculative transfers (`55–58%` prec, `+3.6%` to `+5.5%` speedup). On CPU/NVMe paging (`posix_madvise`), where speculative hints are cheap, combining `EXDR + EXLT v2` maximizes stall reduction (`+37.7%` OOD, `+40.3%` in-domain).
 
-### 3. Offline Island Extraction Speed (`_fast_cube.c` + `ProcessPoolExecutor`)
+### 3. Second Architecture & Academic Baseline Ablation (`DeepSeek-Coder-V2-Lite` + `Qwen3-30B-A3B`)
+
+`python/scripts/train_from_mct1.py` is **architecture-agnostic**: it consumes any `LLAMA_MOE_CACHE_TRACE` (`MCT1`) binary trace from `llama_moe_cache` without model-specific C++ capture code.
+
+#### A. Held-Out 80/20 Baseline Comparison (`Top-Hot`, `Markov-1`, `1L/2L/3L`)
+
+| Model | Method | Prec | Rec | `Top-2` Prec (`B=2`) | Sidecar Size |
+|---|---|---:|---:|---:|---:|
+| **`Qwen3-30B-A3B`** *(48L, 128E, top-8, `@0.65`)* | `top_hot` (static prior) | `0.00%` | `0.00%` | `0.00%` | — |
+| | `markov_1` (`L -> L+1` co-occ.) | `62.97%` | `35.81%` | `74.25%` | — |
+| | `exlt_1l` / `exlt_2l` | `80.98%` / `83.26%` | `45.44%` / `52.73%` | `88.51%` / `91.70%` | — |
+| | **`exlt_3l` (`EXLT v2`)** | **`84.17%`** | **`54.89%`** | **`92.45%`** | `2.2 MB` |
+| **`DeepSeek-Coder-V2-Lite`** *(27L, 64E+shared, top-6, `@0.55`)* | `top_hot` (static prior) | `0.00%` | `0.00%` | `0.00%` | — |
+| | `markov_1` (`L -> L+1` co-occ.) | `51.87%` | `28.72%` | `58.66%` | — |
+| | `exlt_1l` / `exlt_2l` | `71.44%` / `73.99%` | `38.54%` / `45.04%` | `77.37%` / `80.94%` | — |
+| | **`exlt_3l` (`EXLT v2`)** | **`75.43%`** | **`46.37%`** | **`82.39%`** | **`294.7 KB`** |
+
+#### B. Live GPU Verification on `DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M` (`800 MiB` cache, `-c 8192`)
+*Trained in `9.0 s` from a `3,074`-token `MCT1` trace (`sidecars/deepseek-v2-lite`); bit-identical outputs (`7831394650f6` prose, `7a1427e92530` OOD code):*
+
+| Workload | Upstream (unpinned) | Pinned OFF *(r1 / r2)* | Pinned + `EXLT v2` (`c=0.55, B=2`) | VRAM Hit (`<=8`) | Sync H2D Saved | Live GPU Prec |
+|---|---:|---:|---:|---:|---:|---:|
+| **Prose (`1,506` tok)** | `2.64 tok/s` | `3.47` (`3.30`/`3.63`) | **`3.52`** (`3.47`/`3.56`) *(+33% vs upstream)* | `17.79% →` **`24.75%`** | `-7.3 GiB` | **`77.7%`** |
+| **OOD Python Code (`1,315` tok)** | `2.69 tok/s` | `2.67` (`3.33`/`2.00`) | **`3.78`** (`4.13`/`3.42`) *(+40.5% vs upstream)* | `16.39% →` **`23.30%`** | `-7.5 GiB` | **`76.7%`** |
+
+### 4. Offline Island Extraction Speed (`_fast_cube.c` + `ProcessPoolExecutor`)
 * Native C sparse Hamming accelerator (`python/src/exactor_distill/_fast_cube.c`) verified **bit-for-bit identical** to NumPy `grow_soft_cube`:
   * `L16 -> L17` (16,386 tokens, 1,057 rules): **`126.2 s` → `4.86 s` (`26.0×` faster per core)**!
 
@@ -113,5 +138,5 @@ chmod +x install_ubuntu.sh download_model.sh run_qwen3.sh retrain_islands.sh
 ## Honest Limits
 
 * **Models larger than physical RAM still hit SSD bottlenecks:** Running `Qwen3-30B-A3B-Q4_K_M` (18.6 GB) on 15 GB RAM drops generation to `1.30–1.33 tok/s` (`52.11 tok/s` prefill) due to OS page-cache thrashing; `Q3_K_S` (13.3 GB) is the practical sweet spot for 15–16 GB RAM laptops.
-* **Single model & single GPU evaluated so far:** All GPU numbers above are verified on `Qwen3-30B-A3B-Q3_K_S` with an NVIDIA RTX 500 Ada 4 GB laptop GPU (WSL2). Multi-architecture validation (`Mixtral`, `DeepSeek-V2`, etc.) and native Linux desktop PCIe benchmarks are natural next steps.
+* **Two MoE architectures & single GPU evaluated so far:** Verified across `Qwen3-30B-A3B` (fine-grained 128 experts) and `DeepSeek-Coder-V2-Lite` (64 experts + shared experts + MLA) on an NVIDIA RTX 500 Ada 4 GB laptop GPU (WSL2). Fine-grained MoEs (`Qwen3-30B-A3B`) are the 4 GB sweet spot (`10.6–12.0 tok/s`), whereas `DeepSeek-V2-Lite`'s larger per-expert footprint and shared-layer VRAM overhead leave only `800 MiB` for cache (`17%` base hit rate, `3.5–4.1 tok/s`). Native Linux desktop PCIe benchmarks on an 8–12 GB GPU are the next natural step.
 * **GPU vs. CPU predictor defaults:** On GPU, `run_qwen3.sh` now defaults to `EXLT v2` alone (`EXACTOR_DISABLE_EXDR=1`, `budget=2`, `min_conf=0.65`, `moe_cache=1400 MiB`) because higher budgets or adding `EXDR` increase speculative PCIe/VRAM traffic faster than the compute window can hide it. On dedicated headless 4 GB GPUs, passing `--moe-cache-mib 1800` pushes generation to `12.03 tok/s`.
