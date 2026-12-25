@@ -106,8 +106,9 @@ GPU_ARGS=()
 if [ "$USE_GPU" = "yes" ]; then
   if [ -z "$MOE_CACHE_MIB" ]; then
     if [ "${VRAM_MIB:-0}" -le 4500 ]; then
-      # 4 GB VRAM (e.g. RTX 500 Ada): reserve ~2.8 GiB for non-expert weights (~663 MiB), q4_0 KV cache (~864 MiB @ 32k), compute buffers & WDDM headroom
-      MOE_CACHE_MIB=1800
+      # 4 GB VRAM (e.g. RTX 500 Ada): reserve headroom for non-expert weights (~663 MiB), q4_0 KV cache (~864 MiB @ 32k), VMM compute pool & WDDM desktop
+      # Override with --moe-cache-mib 1800 on dedicated/headless 4 GB GPUs
+      MOE_CACHE_MIB=1400
     elif [ "${VRAM_MIB:-0}" -le 8500 ]; then
       MOE_CACHE_MIB=$(( VRAM_MIB - 2400 ))
     else
@@ -131,7 +132,14 @@ fi
 export EXACTOR_MODE="prefetch"
 export EXACTOR_PREFETCH_DIR="$ROOT_DIR/sidecars/qwen3-30b-a3b"
 export EXACTOR_CACHE_CAP="${EXACTOR_CACHE_CAP:-$CACHE_CAP}"
-export EXACTOR_PREFETCH_BUDGET="${EXACTOR_PREFETCH_BUDGET:-8}"
+if [ "$USE_GPU" = "yes" ]; then
+  # GPU Pareto-optimal defaults: EXLT v2 + stream-ordered DMA (B=2 fits compute window, ~75% precision)
+  export EXACTOR_PREFETCH_BUDGET="${EXACTOR_PREFETCH_BUDGET:-2}"
+  export EXACTOR_PREFETCH_MIN_CONF="${EXACTOR_PREFETCH_MIN_CONF:-0.65}"
+  export EXACTOR_DISABLE_EXDR="${EXACTOR_DISABLE_EXDR:-1}"
+else
+  export EXACTOR_PREFETCH_BUDGET="${EXACTOR_PREFETCH_BUDGET:-8}"
+fi
 export EXACTOR_PREFETCH_STATS="${EXACTOR_PREFETCH_STATS:-1}"
 
 if [ -z "$EXCP" ] && [ -f "$ROOT_DIR/models/qwen3_circuits.excp" ]; then

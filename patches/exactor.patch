@@ -1,7 +1,7 @@
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
 old mode 100644
 new mode 100755
-index ba35af021f..ea36792ef6
+index ba35af021f..6917a0174b
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -4,18 +4,25 @@
@@ -131,7 +131,7 @@ index ba35af021f..ea36792ef6
  };
  
  // gate, up, down or gate_up, down
-@@ -330,6 +431,16 @@ struct llama_moe_cache::impl {
+@@ -330,6 +431,17 @@ struct llama_moe_cache::impl {
          ggml_context_ptr ctx;
          ggml_backend_buffer_ptr buf;
          size_t buf_size = 0;
@@ -139,6 +139,7 @@ index ba35af021f..ea36792ef6
 +        // Exactor dedicated async copy stream (RAM -> VRAM prefetch)
 +        ggml_backend_t       copy_backend      = nullptr;
 +        ggml_backend_event_t prefetch_event    = nullptr;
++        ggml_backend_event_t demand_done_event = nullptr;
 +        bool                 prefetch_inflight = false;
 +        int                  eff_budget        = 4;
 +        double               ema_wait_us       = 0.0;
@@ -148,7 +149,7 @@ index ba35af021f..ea36792ef6
      };
  
      // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
-@@ -351,6 +462,9 @@ struct llama_moe_cache::impl {
+@@ -351,6 +463,9 @@ struct llama_moe_cache::impl {
          std::vector<int32_t> cpu_experts;   // experts set in cpu_map
          uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
          std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
@@ -158,7 +159,7 @@ index ba35af021f..ea36792ef6
      };
  
      struct binding {
-@@ -370,10 +484,29 @@ struct llama_moe_cache::impl {
+@@ -370,10 +485,29 @@ struct llama_moe_cache::impl {
  
      int32_t n_expert_used;
  
@@ -188,7 +189,7 @@ index ba35af021f..ea36792ef6
      std::vector<device> devices;
      std::vector<group> groups;
      std::vector<layer> layers;
-@@ -634,6 +767,103 @@ struct llama_moe_cache::impl {
+@@ -634,6 +768,110 @@ struct llama_moe_cache::impl {
                  }
              }
          }
@@ -252,6 +253,12 @@ index ba35af021f..ea36792ef6
 +            ((ex_dir != nullptr && ex_dir[0] != '\0') ||
 +             (ex_mode != nullptr && std::strcmp(ex_mode, "prefetch") == 0));
 +        if (want_exactor) {
++            const bool has_exlt = (exactor::sidecar_exlt_for(1) != nullptr);
++            // On GPU, EXLT v2 alone is Pareto-optimal (higher precision & lower PCIe traffic);
++            // fall back to EXDR if no EXLT sidecars exist or if user overrides EXACTOR_DISABLE_EXDR=0.
++            exactor_use_exdr       = !has_exlt;
++            exactor_adaptive_slack = false;
++            exactor_budget         = has_exlt ? 2 : 4;
 +            if (const char * v = std::getenv("EXACTOR_DISABLE_EXDR")) {
 +                exactor_use_exdr = (std::atoi(v) == 0);
 +            }
@@ -266,9 +273,9 @@ index ba35af021f..ea36792ef6
 +            }
 +            if (const char * v = std::getenv("EXACTOR_PREFETCH_MIN_CONF")) {
 +                exactor_min_conf = (float) std::atof(v);
-+            } else if (exactor::sidecar_exlt_for(1) != nullptr) {
-+                // Calibrated probability threshold for EXLT v2 + EXDR
-+                exactor_min_conf = 0.42f;
++            } else if (has_exlt) {
++                // High-precision calibrated threshold matched to GPU compute overlap window
++                exactor_min_conf = 0.65f;
 +            }
 +            exactor_vram_enabled = (exactor_budget > 0);
 +            if (exactor_vram_enabled && !no_alloc) {
@@ -281,7 +288,8 @@ index ba35af021f..ea36792ef6
 +                    ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
 +                    d.copy_backend = ggml_backend_dev_init(dev, nullptr);
 +                    if (d.copy_backend != nullptr) {
-+                        d.prefetch_event = ggml_backend_event_new(dev);
++                        d.prefetch_event    = ggml_backend_event_new(dev);
++                        d.demand_done_event = ggml_backend_event_new(dev);
 +                        async_devs++;
 +                    }
 +                }
@@ -292,16 +300,19 @@ index ba35af021f..ea36792ef6
      }
  
      // the device that caches layer il
-@@ -679,7 +909,50 @@ struct llama_moe_cache::impl {
+@@ -679,7 +917,57 @@ struct llama_moe_cache::impl {
          fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
      }
  
-+    void wait_prefetch(device & d) {
++    void wait_prefetch(device & d, bool host_sync = false) {
 +        if (!d.prefetch_inflight) {
 +            return;
 +        }
 +        const auto tw0 = std::chrono::steady_clock::now();
-+        if (d.prefetch_event != nullptr) {
++        if (!host_sync && d.prefetch_event != nullptr) {
++            // Non-blocking GPU-side stream wait: zero CPU stall, guarantees DMA finished before compute
++            ggml_backend_event_wait(d.backend, d.prefetch_event);
++        } else if (d.prefetch_event != nullptr) {
 +            ggml_backend_event_synchronize(d.prefetch_event);
 +        } else if (d.copy_backend != nullptr) {
 +            ggml_backend_synchronize(d.copy_backend);
@@ -312,7 +323,7 @@ index ba35af021f..ea36792ef6
 +        stats_exactor.wait_calls++;
 +        d.ema_wait_us = (d.wait_ticks == 0) ? w_us : (0.85 * d.ema_wait_us + 0.15 * w_us);
 +        d.wait_ticks++;
-+        if (exactor_adaptive_slack && (d.wait_ticks & 15) == 0) {
++        if (host_sync && exactor_adaptive_slack && (d.wait_ticks & 15) == 0) {
 +            if (d.ema_wait_us > 180.0 && d.eff_budget > 1) {
 +                d.eff_budget--;
 +            } else if (d.ema_wait_us < 40.0 && d.eff_budget < exactor_budget) {
@@ -324,7 +335,11 @@ index ba35af021f..ea36792ef6
 +
      ~impl() {
 +        for (device & d : devices) {
-+            wait_prefetch(d);
++            wait_prefetch(d, /*host_sync=*/true);
++            if (d.demand_done_event != nullptr) {
++                ggml_backend_event_free(d.demand_done_event);
++                d.demand_done_event = nullptr;
++            }
 +            if (d.prefetch_event != nullptr) {
 +                ggml_backend_event_free(d.prefetch_event);
 +                d.prefetch_event = nullptr;
@@ -343,7 +358,7 @@ index ba35af021f..ea36792ef6
          log_stats();
          if (trace != nullptr) {
              fclose(trace);
-@@ -740,6 +1013,8 @@ struct llama_moe_cache::impl {
+@@ -740,6 +1028,8 @@ struct llama_moe_cache::impl {
              return 0;
          }
  
@@ -352,7 +367,7 @@ index ba35af021f..ea36792ef6
          // large batches only read the cache, so the experts used in generation stay in it
          const int32_t * slots = g.lru.slot_map[b.il];
          if (slots == nullptr || slots[e] >= g.n_slots) {
-@@ -804,6 +1079,47 @@ struct llama_moe_cache::impl {
+@@ -804,6 +1094,47 @@ struct llama_moe_cache::impl {
          ids.resize(ggml_nelements(sel));
          ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
          ggml_backend_synchronize(backend);
@@ -400,10 +415,17 @@ index ba35af021f..ea36792ef6
  
          if (trace != nullptr) {
              write_trace(il, n_used);
-@@ -858,9 +1174,183 @@ struct llama_moe_cache::impl {
+@@ -858,9 +1189,196 @@ struct llama_moe_cache::impl {
          // the next copy synchronizes the backend before it changes the slot map again
          ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
  
++        // Signal when critical-path demand fills + slot_map finish so copy_backend
++        // never contends with demand DMA on the PCIe H2D engine
++        device & dev_cur = devices[g.id];
++        if (exactor_vram_enabled && dev_cur.demand_done_event != nullptr) {
++            ggml_backend_event_record(dev_cur.demand_done_event, backend);
++        }
++
 +        // Launch overlapped RAM->VRAM prefetch for layer il+1 on dedicated async copy stream
 +        schedule_exactor_prefetch(il, n_used);
 +
@@ -436,7 +458,7 @@ index ba35af021f..ea36792ef6
 +
 +        const int32_t n_expert = g.lru.n_expert;
 +        const size_t  n_tokens = ids.size() / (size_t) n_used;
-+        if (n_tokens == 0) {
++        if (n_tokens == 0 || n_tokens > 8) {
 +            return;
 +        }
 +
@@ -552,6 +574,12 @@ index ba35af021f..ea36792ef6
 +            return;
 +        }
 +
++        // Order prefetch DMA strictly AFTER layer il demand fills so PCIe H2D never contends
++        // with the critical path; prefetch overlaps purely with layer il FFN + il+1 attention compute
++        if (d.demand_done_event != nullptr) {
++            ggml_backend_event_wait(d.copy_backend, d.demand_done_event);
++        }
++
 +        // Async DMA on dedicated copy stream (overlaps with GPU compute of layer il FFN + layer il+1 attention)
 +        size_t bytes = 0;
 +        for (size_t ip = 0; ip < next_l.experts.size(); ++ip) {
@@ -584,7 +612,7 @@ index ba35af021f..ea36792ef6
      void log_stats() const {
          auto log = [](const char * name, const stats & st) {
              const size_t n = st.hits + st.misses;
-@@ -875,6 +1365,20 @@ struct llama_moe_cache::impl {
+@@ -875,6 +1393,20 @@ struct llama_moe_cache::impl {
          if (stats_copy.hits > 0) {
              LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
          }

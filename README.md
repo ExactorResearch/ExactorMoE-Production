@@ -30,18 +30,42 @@ Hardware: **Intel Core Ultra 7 155H (15 GB RAM)** + **NVIDIA RTX 500 Ada Laptop 
 | **`EXLT v2` only (`min_conf=0.45, B=4`)** | `24/128` (4 GB VRAM) | `62,692` / `96,269` (`26.04%`) | **`+34.9%`** | **`71.8%`** | **`1.17`** | **`1.34 µs/call`** |
 | **`EXDR + EXLT v2` (`min_conf=0.40, B=4`)** | `48/128` (16 GB RAM) | `22,990` / `34,794` (`9.41%`) | **`+33.9%`** | `68.0%` | `1.23` | `2.71 µs/call` |
 
-### 2. GPU RAM → VRAM (`llama_moe_cache`, RTX 500 Ada 4 GB)
+### 2. GPU RAM → VRAM 2×2 Ablation (`llama_moe_cache`, RTX 500 Ada 4 GB, `32k` Context)
 
-| Configuration (`1600 MiB` VRAM, 63 generated tokens) | Generation | VRAM Hit Rate (`<=8` / `>8`) | Sync PCIe Uploads | Prefetch Hits / Precision |
+Interleaved A-B-A-B runs (`--temp 0 --seed 42 -n 128 --ignore-eos -c 32768 -fa on -ctk q4_0 -ctv q4_0`) isolating **host pinning (`cudaHostRegister`)** from **Exactor v3.1 stream-ordered prefetching**. Every configuration produced **bit-for-bit identical output text** (Prose SHA-256 `0030b94f857c`, OOD Code SHA-256 `5eb8e6dbdbe6` — **0% quality loss**).
+
+#### A. Long Technical Prose (`1,506` tok prefill + `127` tok gen, `moe_cache=1400 MiB`)
+
+| Configuration | Prefill (`tok/s`) | Generation (`tok/s`) | Gain vs Pinned OFF | VRAM Hit (`<=8`) | Sync H2D Uploaded | Prefetch Prec / Vol |
+|---|---:|---:|---:|---:|---:|---:|
+| **Upstream (`llama_moe_cache`, unpinned, Exactor OFF)** | `54.82` *(cold)* | `7.27` | — | `53.43%` | `44,565 MiB` | — |
+| **Pinned ONLY (`cudaHostRegister`, Exactor OFF)** *(mean of 2)* | `252.84` | `9.72` *(9.75 / 9.69)* | baseline | `53.43%` | `44,565 MiB` | — |
+| **Pinned + `EXLT v2` (`c=0.65, B=2`, GPU stream-ordered)** *(mean of 2)* | **`254.87`** | **`10.62`** *(10.64 / 10.59)* | **`+9.2%`** | **`64.66%`** | **`33,817 MiB`** (`-10.7 GiB`) | **`74.3%`** / `14.7 GiB` |
+| **Pinned + `EXLT v2` (`c=0.70, B=1`, GPU stream-ordered)** | `232.10` | **`10.63`** | **`+9.4%`** | `60.39%` | `37,908 MiB` | **`76.5%`** / `8.7 GiB` |
+| **Pinned + `EXDR + EXLT v2` (`c=0.65, B=2`)** | `266.90` | `10.07` | `+3.6%` | `64.23%` | `34,234 MiB` | `54.6%` / `19.8 GiB` |
+
+#### B. Strict Out-of-Domain Python Code (`islands.py`, `1,315` tok prefill + `127` tok gen, `moe_cache=1400 MiB`)
+*Trained exclusively on English prose, evaluated zero-shot on unseen Python source code:*
+
+| Configuration | Prefill (`tok/s`) | Generation (`tok/s`) | Gain vs Pinned OFF | Gain vs Upstream | VRAM Hit (`<=8`) | Sync H2D Uploaded | Prefetch Prec |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Upstream (`llama_moe_cache`, unpinned, Exactor OFF)** *(warm)* | `113.63` | `8.48` | — | baseline | `53.54%` | `44,455 MiB` | — |
+| **Pinned ONLY (`cudaHostRegister`, Exactor OFF)** *(mean of 2)* | `210.39` | `9.78` *(9.78 / 9.78)* | baseline | `+15.3%` | `53.54%` | `44,455 MiB` | — |
+| **Pinned + `EXLT v2` (`c=0.65, B=2`, stream-ordered)** *(mean of 2)* | **`207.96`** | **`10.73`** *(10.74 / 10.72)* | **`+9.7%`** | **`+26.5%`** | **`65.48%`** | **`33,034 MiB`** (`-11.4 GiB`) | **`75.0%`** |
+| **Pinned + `EXDR + EXLT v2` (`c=0.65, B=2`)** | `205.59` | `10.32` | `+5.5%` | `+21.7%` | `65.31%` | `33,198 MiB` | `57.8%` |
+
+#### C. Scaling Across VRAM Cache Budgets (Pinned DMA, Prose `1,506` tok)
+
+| VRAM Cache Budget | Pinned OFF (`tok/s` / hit) | Pinned + `EXLT v2` (`B=2, c=0.60–0.65`) | Pure Exactor Speedup | Sync H2D Eliminated |
 |---|---:|---:|---:|---:|
-| **Baseline (`llama_moe_cache`, Exactor OFF)** | `9.76 tok/s` | `62.82%` / `1.22%` | `21,973 MiB` | — |
-| **Exactor `EXDR` (`B=8`, unpinned mmap)** | **`11.60 tok/s`** (**+18.9%**) | `72.17%` / `16.04%` | **`16,859 MiB`** (`-5.1 GB`) | `2,615` / `50.7%` |
-| **Exactor `EXLT v1` (`min_conf=0.45, B=4`, unpinned)** | `11.02 tok/s` | `73.93%` / `9.64%` | `16,275 MiB` | `3,361` / **`57.2%`** |
+| **`1000 MiB`** *(tight VRAM)* | `8.33` / `43.61%` | **`9.23`** / `56.52%` (`76.4%` prec) | **`+10.8%`** | `-12.4 GiB` |
+| **`1400 MiB`** *(4 GB laptop default)* | `9.72` / `53.43%` | **`10.62`** / `64.66%` (`74.3%` prec) | **`+9.2%`** | `-10.7 GiB` |
+| **`1800 MiB`** *(dedicated 4 GB)* | `11.23` / `62.16%` | **`12.03`** / `71.48%` (`68.2%` prec) | **`+7.1%`** | `-8.9 GiB` |
 
-* **True Async DMA Unlock (`cudaHostRegister` on `mmap` GGUF, added in v3):** Measured directly on RTX 500 Ada (WSL2) over `Qwen3-30B-A3B-Q3_K_S.gguf` (all 12 GB register with zero error):
-  * Unpinned `mmap` H2D: `3.74 GB/s` (`534.4 µs` synchronous CPU block per 2 MiB expert — no real DMA overlap).
-  * **Pinned `mmap` H2D (`GGML_CUDA_REGISTER_HOST=1` in v3):** **`9.44 GB/s` (2.52× bandwidth)** and **`6.9 µs` async submit (77× faster submit — true hardware compute/DMA overlap)**!
-* **Live `llama-server` with 32k context (`-c 32768 -fa on -ctk q4_0 -ctv q4_0 --moe-cache-mib 1800`):** `1,387`-token prompt prefill at **`157.08 tok/s`** (`8.83 s`, `3,637 / 4,094 MiB` VRAM).
+* **Key Systems Findings:**
+  1. **True Async DMA Unlock (`cudaHostRegister` on `mmap` GGUF):** Unpinned `mmap` silently forces synchronous CPU staging (`3.74 GB/s`, `534.4 µs` submit per 2 MiB expert). Auto-pinning (`<= 88%` RAM) unlocks **`9.44 GB/s` (2.52×)** and **`6.9 µs` async submit (77×)**, boosting prefill **+85% (`113.6 → 210.4 tok/s`)** and generation **+15.3%** even before prefetching.
+  2. **GPU Stream Event Ordering (`demand_done_event` + non-blocking `prefetch_event` wait):** Without explicit stream ordering, `copy_backend` contends with `backend`'s critical-path demand fills on the single PCIe H2D engine — causing a `-1.9%` slowdown (`11.23 → 11.02 tok/s`) despite cutting misses by `-34.7%`. Ordering prefetch DMA strictly *after* `demand_done_event` and tuning `budget=2` (`~410 µs` DMA inside the `~550 µs` GPU compute window) flips this into a consistent **`+7.1%` to `+10.8%`** net speedup with zero prefill regression.
+  3. **`EXLT v2` vs `EXDR` Role Separation:** On GPU, **`EXLT v2` alone** is the Pareto-optimal default (`74–76%` precision, `+9.2%` to `+10.8%` speedup), whereas adding `EXDR` adds `+5 GiB` of lower-precision speculative transfers (`55–58%` prec, `+3.6%` to `+5.5%` speedup). On CPU/NVMe paging (`posix_madvise`), where speculative hints are cheap, combining `EXDR + EXLT v2` maximizes stall reduction (`+37.7%` OOD, `+40.3%` in-domain).
 
 ### 3. Offline Island Extraction Speed (`_fast_cube.c` + `ProcessPoolExecutor`)
 * Native C sparse Hamming accelerator (`python/src/exactor_distill/_fast_cube.c`) verified **bit-for-bit identical** to NumPy `grow_soft_cube`:
@@ -49,15 +73,15 @@ Hardware: **Intel Core Ultra 7 155H (15 GB RAM)** + **NVIDIA RTX 500 Ada Laptop 
 
 ---
 
-## Core Architecture (v3)
+## Core Architecture (v3.1)
 
 1. **`EXDR` Inverted Bit-Index (`src/models/exactor-exdr.cpp`):** Builds load-balanced rarest-positive-bit buckets once on load; an 8-hot expert mask evaluates only `8/128` buckets (`~6%` of rules) sorted by weight descending with early-out (`0.55 µs/call`).
 2. **`EXLT v2` 3-Layer Calibrated Logistic (`python/scripts/build_qwen3_exlt.py`):** Quantized `int8` logistic weights over `(L, L-1, L-2) -> L+1` (`~48 KB/layer`, `2.2 MB` total). Evaluated with `alignas(32) int16_t` AVX2 accumulators and monotonic logit cutoff skipping `expf()` for ~92% of experts (`1.34–1.93 µs/call`).
-3. **True Async RAM → VRAM Pipeline (`src/llama-moe-cache.cpp`):**
+3. **Stream-Ordered Async RAM → VRAM Pipeline (`src/llama-moe-cache.cpp`):**
    * Auto-pins host expert `mmap` buffers via `ggml_backend_register_host_buffer` when model fits safely in physical RAM (`<= 88%` RAM).
-   * Dedicated non-blocking GPU stream (`copy_backend` + `ggml_backend_event_t`).
+   * Dedicated non-blocking GPU stream (`copy_backend`) strictly ordered via hardware events (`demand_done_event` → prefetch DMA during FFN+Attn compute → GPU-side `ggml_backend_event_wait(backend, prefetch_event)` with zero CPU blocking).
+   * Decode-only guard (`n_tokens <= 8`) prevents any prefill overhead.
    * **Hotness Guard:** Speculative prefetches (`p < 0.70`) never evict hot `ClassLRU` experts (`class >= 2`).
-   * **Adaptive PCIe Slack Controller:** Measures `wait_us` on `prefetch_event` and automatically throttles `eff_budget` so prefetch DMA stays hidden behind GPU compute.
 
 ---
 
@@ -89,4 +113,5 @@ chmod +x install_ubuntu.sh download_model.sh run_qwen3.sh retrain_islands.sh
 ## Honest Limits
 
 * **Models larger than physical RAM still hit SSD bottlenecks:** Running `Qwen3-30B-A3B-Q4_K_M` (18.6 GB) on 15 GB RAM drops generation to `1.30–1.33 tok/s` (`52.11 tok/s` prefill) due to OS page-cache thrashing; `Q3_K_S` (13.3 GB) is the practical sweet spot for 15–16 GB RAM laptops.
-* **Out-of-domain tuning:** On unseen code/languages with a 4 GB GPU, `EXACTOR_PREFETCH_MIN_CONF=0.42..0.45` (and optionally `EXACTOR_DISABLE_EXDR=1` for `EXLT v2` alone) gives the cleanest precision (`~72%`) and tightest `IO_Amp` (`1.17`).
+* **Single model & single GPU evaluated so far:** All GPU numbers above are verified on `Qwen3-30B-A3B-Q3_K_S` with an NVIDIA RTX 500 Ada 4 GB laptop GPU (WSL2). Multi-architecture validation (`Mixtral`, `DeepSeek-V2`, etc.) and native Linux desktop PCIe benchmarks are natural next steps.
+* **GPU vs. CPU predictor defaults:** On GPU, `run_qwen3.sh` now defaults to `EXLT v2` alone (`EXACTOR_DISABLE_EXDR=1`, `budget=2`, `min_conf=0.65`, `moe_cache=1400 MiB`) because higher budgets or adding `EXDR` increase speculative PCIe/VRAM traffic faster than the compute window can hide it. On dedicated headless 4 GB GPUs, passing `--moe-cache-mib 1800` pushes generation to `12.03 tok/s`.
