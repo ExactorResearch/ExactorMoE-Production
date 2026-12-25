@@ -15,7 +15,7 @@ import argparse
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 
@@ -98,7 +98,7 @@ def main() -> int:
 
     tot_rules = 0
     tot_bytes = 0
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futs = [pool.submit(_process_one, t) for t in tasks]
         done = 0
         for fut in as_completed(futs):

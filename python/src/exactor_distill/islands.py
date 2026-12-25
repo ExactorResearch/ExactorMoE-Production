@@ -525,6 +525,65 @@ def _per_expert_drop_order(
     return np.argsort(score).tolist()
 
 
+import ctypes as _ctypes
+import subprocess as _subprocess
+
+_FAST_CUBE_FN = None
+_FAST_CUBE_PROBED = False
+
+
+def _load_fast_cube():
+    global _FAST_CUBE_FN, _FAST_CUBE_PROBED
+    if _FAST_CUBE_PROBED:
+        return _FAST_CUBE_FN
+    _FAST_CUBE_PROBED = True
+    here = os.path.dirname(os.path.abspath(__file__))
+    so_path = os.path.join(here, '_fast_cube.so')
+    c_path = os.path.join(here, '_fast_cube.c')
+    if not os.path.exists(so_path) and os.path.exists(c_path):
+        try:
+            _subprocess.run(
+                ['gcc', '-O3', '-march=native', '-shared', '-fPIC', c_path, '-o', so_path, '-lm'],
+                check=True, stdout=_subprocess.DEVNULL, stderr=_subprocess.DEVNULL,
+            )
+        except Exception:
+            return None
+    if not os.path.exists(so_path):
+        return None
+    try:
+        lib = _ctypes.CDLL(so_path)
+        fn = lib.grow_soft_cube_fast
+        fn.argtypes = [
+            _ctypes.c_int, _ctypes.c_int,
+            _ctypes.c_void_p, _ctypes.c_void_p,
+            _ctypes.c_void_p, _ctypes.c_void_p,
+            _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+            _ctypes.c_double, _ctypes.c_int, _ctypes.c_double,
+            _ctypes.c_void_p, _ctypes.c_void_p,
+        ]
+        fn.restype = None
+        _FAST_CUBE_FN = fn
+    except Exception:
+        _FAST_CUBE_FN = None
+    return _FAST_CUBE_FN
+
+
+def _build_sparse_cube_ctx(X_T: np.ndarray):
+    """Precompute per-row popcount + per-bit CSR ones lists once per layer."""
+    X_T = np.ascontiguousarray(X_T, dtype=np.uint8)
+    n_bits, _n_rows = X_T.shape
+    row_pop = np.ascontiguousarray(X_T.sum(axis=0, dtype=np.uint8))
+    offs = [0]
+    idxs = []
+    for v in range(n_bits):
+        nz = np.flatnonzero(X_T[v]).astype(np.int32)
+        idxs.append(nz)
+        offs.append(offs[-1] + len(nz))
+    ones_off = np.ascontiguousarray(np.array(offs, dtype=np.int32))
+    ones_idx = np.ascontiguousarray(np.concatenate(idxs) if idxs else np.empty(0, dtype=np.int32))
+    return X_T, row_pop, ones_off, ones_idx
+
+
 def grow_soft_cube(
     seed_bits: np.ndarray,
     X_bits: np.ndarray,
@@ -534,6 +593,7 @@ def grow_soft_cube(
     passes: int = 1,
     wilson_z: float = 0.0,
     X_T: np.ndarray | None = None,
+    fast_ctx: tuple | None = None,
 ) -> tuple[int, int, int, int, int, int]:
     """Greedy soft-purity cube expansion using O(N) incremental mismatch counts.
 
@@ -544,6 +604,33 @@ def grow_soft_cube(
 
     Returns (care_lo, care_hi, val_lo, val_hi, pos_count, total_count).
     """
+    if fast_ctx is not None:
+        fn = _load_fast_cube()
+        if fn is not None:
+            c_XT, c_pop, c_off, c_idx = fast_ctx
+            n_bits, n_rows = c_XT.shape
+            sb_c = np.ascontiguousarray(seed_bits, dtype=np.uint8)
+            y_c = np.ascontiguousarray(y, dtype=np.uint8)
+            ord_c = np.ascontiguousarray(
+                var_order if var_order is not None else list(range(n_bits - 1, -1, -1)),
+                dtype=np.int32,
+            )
+            out_u64 = np.zeros(4, dtype=np.uint64)
+            out_cnt = np.zeros(2, dtype=np.int32)
+            fn(
+                n_bits, n_rows,
+                c_XT.ctypes.data, c_pop.ctypes.data,
+                c_off.ctypes.data, c_idx.ctypes.data,
+                y_c.ctypes.data, sb_c.ctypes.data, ord_c.ctypes.data,
+                float(min_purity), int(max(1, passes)), float(wilson_z),
+                out_u64.ctypes.data, out_cnt.ctypes.data,
+            )
+            return (
+                int(out_u64[0]), int(out_u64[1]),
+                int(out_u64[2]), int(out_u64[3]),
+                int(out_cnt[0]), int(out_cnt[1]),
+            )
+
     if X_T is None:
         X_T = np.ascontiguousarray(X_bits.T)
     n_bits, n_rows = X_T.shape
@@ -644,6 +731,7 @@ def extract_prefetch_islands(
 
     X_sub = unpack_u64_to_bits(sub_lo, sub_hi, n_bits)
     X_sub_T = np.ascontiguousarray(X_sub.T)
+    fast_ctx = _build_sparse_cube_ctx(X_sub_T) if _load_fast_cube() is not None else None
     islands_by_expert: dict[int, list[Island]] = {}
     total_islands = 0
     care_lens: list[int] = []
@@ -687,7 +775,7 @@ def extract_prefetch_islands(
             )
             cl, ch, vl, vh, _p, _t = grow_soft_cube(
                 sb, X_sub, y_sub, min_purity=min_purity, var_order=v_order,
-                passes=1, X_T=X_sub_T,
+                passes=1, X_T=X_sub_T, fast_ctx=fast_ctx,
             )
             if cl == 0 and ch == 0:
                 consecutive_fails += 1

@@ -19,3 +19,4 @@ work/retrain_cap/
 sidecars/*.old_corrupted/
 *:Zone.Identifier
 .DS_Store
+*.so

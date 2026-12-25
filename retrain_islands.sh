@@ -42,7 +42,14 @@ python "$ROOT_DIR/python/scripts/build_qwen3_sidecar.py" \
   --out-dir "$ROOT_DIR/sidecars/qwen3-30b-a3b" \
   --n-layers 48 --n-experts 128 --top-k 8 \
   --min-purity 0.80 --max-islands 20 --min-support 12 \
-  --max-train-rows 24000 --max-seeds 64 --workers "$((THREADS > 4 ? 4 : THREADS))"
+  --max-train-rows 24000 --max-seeds 64 --workers "$((THREADS > 8 ? 8 : THREADS))"
+
+echo "=== [2b/3] Training 47 EXLT v2 (3-layer calibrated logistic) sidecars ==="
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+python "$ROOT_DIR/python/scripts/build_qwen3_exlt.py" \
+  --work "$CAP_DIR" \
+  --out-dir "$ROOT_DIR/sidecars/qwen3-30b-a3b" \
+  --n-layers 48 --n-experts 128 --top-k 8 --workers "$((THREADS > 8 ? 8 : THREADS))"
 
 if [ "$BUILD_EXCP" = "yes" ]; then
   echo "=== [3/3] Packing circuit-defragmented EXCP file ==="

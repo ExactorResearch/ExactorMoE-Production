@@ -33,9 +33,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Auto-detect first GGUF in models/ if not specified
+# Auto-detect GGUF in models/ if not specified (prefer largest model that fits in system RAM)
 if [ -z "$MODEL" ]; then
-  MODEL="$(find "$ROOT_DIR/models" -maxdepth 2 -name "*.gguf" | head -n 1 || true)"
+  BEST_FIT=""
+  BEST_FIT_SZ=0
+  FIRST_ANY=""
+  while IFS= read -r f; do
+    [ -z "$FIRST_ANY" ] && FIRST_ANY="$f"
+    fsz="$(stat -c%s "$f")"
+    fgb="$(( fsz / 1024 / 1024 / 1024 ))"
+    if [ "$fgb" -lt "$RAM_GB" ] && [ "$fsz" -gt "$BEST_FIT_SZ" ]; then
+      BEST_FIT="$f"
+      BEST_FIT_SZ="$fsz"
+    fi
+  done < <(find "$ROOT_DIR/models" -maxdepth 2 -name "*.gguf" | sort)
+  MODEL="${BEST_FIT:-$FIRST_ANY}"
 fi
 if [ -z "$MODEL" ] || [ ! -f "$MODEL" ]; then
   echo "No GGUF model found in $ROOT_DIR/models. Run ./download_model.sh q8_0 first."
@@ -101,6 +113,10 @@ if [ "$USE_GPU" = "yes" ]; then
     fi
   fi
   GPU_ARGS=(-ngl 99 --cpu-moe --moe-cache-mib "$MOE_CACHE_MIB" --moe-cache-cpu-share "$MOE_CPU_SHARE")
+  if [ "$MODEL_GB" -lt "$RAM_GB" ]; then
+    # Pin mmap expert buffers when model fits in RAM -> 2.5x PCIe H2D & true async DMA overlap
+    export GGML_CUDA_REGISTER_HOST="${GGML_CUDA_REGISTER_HOST:-1}"
+  fi
 else
   GPU_ARGS=(-ngl 0)
 fi
@@ -112,7 +128,7 @@ fi
 
 export EXACTOR_MODE="prefetch"
 export EXACTOR_PREFETCH_DIR="$ROOT_DIR/sidecars/qwen3-30b-a3b"
-export EXACTOR_CACHE_CAP="$CACHE_CAP"
+export EXACTOR_CACHE_CAP="${EXACTOR_CACHE_CAP:-$CACHE_CAP}"
 export EXACTOR_PREFETCH_BUDGET="${EXACTOR_PREFETCH_BUDGET:-8}"
 export EXACTOR_PREFETCH_STATS="${EXACTOR_PREFETCH_STATS:-1}"
 
