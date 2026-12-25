@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exlt-v2"
+version = "0.1.0"
+description = "EXLT v2: Sub-microsecond Continuous Certainty Islands (int8 calibrated logistic transitions) for MoE LLMs, Storage/CDN Prefetching, Selective ML & RecSys"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    {name = "ExactorResearch"},
+]
+keywords = [
+    "certainty-islands",
+    "selective-prediction",
+    "prefetch",
+    "caching",
+    "logistic-regression",
+    "quantization",
+    "int8",
+    "moe",
+    "llama-cpp",
+    "low-latency",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Hardware",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "build>=1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ExactorResearch/ExactorMoE-Production"
+Repository = "https://github.com/ExactorResearch/ExactorMoE-Production"
+Documentation = "https://github.com/ExactorResearch/ExactorMoE-Production/tree/main/packages/exlt/docs"
+Issues = "https://github.com/ExactorResearch/ExactorMoE-Production/issues"
+
+[project.scripts]
+exlt = "exlt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+exlt = ["py.typed", "_kernel.c"]
