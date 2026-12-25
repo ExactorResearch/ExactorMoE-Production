@@ -120,4 +120,16 @@ Reproduced directly via `exlt bench --domains` (results saved in [`benchmarks/re
 | **Edge CDN / Microservice Cache Pre-warming** | `288 → 96` | `27.4 KB` | `0.0%` / `0.0581` | **`81.0%`** / **`0.0082`** | `80.6%` / `30.3%` | `98.0%` | **`0.333 µs`** (`2.02×`, `3.00M/s`) |
 | **Real-Time Cyber / Fraud Alert Triage** *(Selective ML)* | `384 → 32` | `12.1 KB` | `0.0%` / `0.0279` | **`87.2%`** / **`0.0073`** | `87.2%` / `17.7%` | `99.7%` | **`0.081 µs`** (`2.72×`, `12.3M/s`) |
 | **RecSys Embedding Shard Prefetch** *(DLRM / Feature Store)* | `384 → 64` | `24.3 KB` | `0.0%` / `0.0795` | **`89.0%`** / **`0.0143`** | `87.4%` / `23.5%` | `98.3%` | **`0.153 µs`** (`2.38×`, `6.54M/s`) |
-| **Real Python Stdlib Symbol-Cache Stream** *(real non-LLM data)* | `384 → 128` | `48.5 KB` | `63.3%` / `0.0352` | **`70.9%`** / **`0.0101`** | `70.6%` / `7.9%` | `99.5%` | **`0.237 µs`** (`3.40×`, `4.22M/s`) |
+| **Real Python Stdlib Symbol-Cache Stream** *(real non-LLM data)* | `384 → 128` | `48.5 KB` | `63.3%` / `0.0352` | **`70.9%`** / **`0.0101`** | `70.6%` / `7.9%` | `99.5%` | **`0.232 µs`** (`3.57×`, `4.31M/s`) |
+
+---
+
+## 7. Real-Valued Public OpenML Datasets (`RealCertaintyPredictor` vs 250-Tree `GBDT`)
+
+Evaluated on 80/20 stratified splits across 3 public OpenML benchmarks (`GBDT` trained on original unbinned features):
+
+| Public Dataset | `EXLT v2` (quantiles) | `RealEXLT` Stage-1 (sup. cuts) | **`RealEXLT` + 32 Box Islands** *(100% White-Box)* | 250-Tree `GBDT` (black-box) | 3-Stage Cascade (`RealEXLT → GBDT`) |
+|---|---:|---:|---:|---:|---|
+| **`Spambase`** *(4,601 emails, 57 continuous)* | `88.06%` (`AUC 0.940`) | **`94.90%`** (`F1 93.46%`, `ECE 0.013`) | `94.03%` (`AUC 0.9835`, **`ECE 0.011`**) | `94.68%` (`F1 93.22%`, `ECE 0.022`) | **`94.68%`** (`88.9%` fast @ `97.68%`) |
+| **`German Credit`** *(1,000 apps, mixed)* | `74.00%` (`AUC 0.755`) | `75.50%` (**`ECE 0.051`**) | **`78.50%`** (**+5.5 pp vs GBDT**, `F1 85.02%`) | `73.00%` (`F1 81.38%`, `ECE 0.151`) | `74.00%` (`37.0%` fast @ `86.49%`) |
+| **`PhishingWebsites`** *(11,055 URLs, cyber)* | `93.89%` (`AUC 0.989`) | `93.98%` (`AUC 0.989`) | **`94.39%`** (`AUC 0.9892`, `ECE 0.015`) | **`97.33%`** (`AUC 0.9969`) | **`97.01%`** (`85.6%` fast @ `98.57%`) |

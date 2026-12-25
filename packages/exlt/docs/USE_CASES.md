@@ -80,6 +80,28 @@ pred = shard_predictor.predict_islands(
 )
 ```
 
+### D. Real-Valued Tabular Data in 100% White-Box (`RealCertaintyPredictor`)
+
+When features are continuous or mixed real numbers ($x \in \mathbb{R}^d$, such as credit income, word frequencies, or telemetry sensors), blind quantile binning loses resolution. Use `RealCertaintyPredictor`, which learns supervised thermometer thresholds + residual geometric Box Islands + per-sample `.explain(x)` reason codes using pure NumPy:
+
+```python
+from exlt import RealCertaintyPredictor
+
+model = RealCertaintyPredictor.fit(
+    X_train, y_train,
+    feature_names=["income", "debt_ratio", "age", "late_payments"],
+    max_splits=6,
+    n_islands=24,
+    min_conf=0.65,
+    hot_conf=0.85,
+)
+zones = model.predict_zones(X_test)
+exp = model.explain(X_test[0], top_k=3)
+print(exp.zone, exp.prob, exp.top_positive_reasons)
+```
+
+See runnable script: [`examples/real_valued_whitebox.py`](../examples/real_valued_whitebox.py).
+
 ---
 
 ## Reproducing All Cross-Domain Benchmarks

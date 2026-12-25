@@ -72,6 +72,19 @@ Dataclass returned by `evaluate(...)` and `compute_calibration_metrics(...)`:
 
 ---
 
+### `RealCertaintyPredictor` (`x ∈ ℝ^d`, 100% White-Box)
+
+For continuous or mixed real-valued tabular data (`income`, `frequencies`, `sensors`) with zero dependencies beyond NumPy:
+
+- **`RealCertaintyPredictor.fit(X, y, feature_names=None, max_splits=8, n_islands=32, lam=6.0, steps=450, min_conf=0.65, hot_conf=0.85) -> RealCertaintyPredictor`**
+  Learns supervised 1D thermometer cuts + standardized `signed log1p` + up to `n_islands` 2–3 condition geometric Box Islands on residuals, calibrated via Lipschitz-scaled L2 logistic regression.
+- **`.predict_proba(X) -> np.ndarray`**: Calibrated probabilities in `[0, 1]`.
+- **`.predict_zones(X, min_conf=None, hot_conf=None) -> dict[str, np.ndarray]`**: Returns masks for `high_certainty_pos`, `high_certainty_neg`, `certainty_pos`, `certainty_neg`, `ocean`, and `fast_path`.
+- **`.explain(x, top_k=5) -> RealPredictionExplanation`**: Returns `prob`, `logit`, `zone`, `top_positive_reasons`, `top_negative_reasons`, and `active_islands` in human-readable form.
+- **`.save(path)` / `RealCertaintyPredictor.load(path)`**: Clean JSON persistence (`RealEXLT-v1`).
+
+---
+
 ## 2. Utilities, Traces & Baselines
 
 - **`to_multihot(ids, n_features) -> np.ndarray`**: Converts `(N, top_k)` integer IDs to `(N, n_features)` `float32`.

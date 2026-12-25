@@ -4,7 +4,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Sub-Microsecond C99](https://img.shields.io/badge/C99%20kernel-0.08–0.61%20µs-brightgreen.svg)](#verified-benchmarks)
 
-**`exlt-v2`** (*Exactor Logistic Transition v2*) is a standalone, pip-installable library and wire format for **Continuous Certainty Islands** — ultra-compact (`12–48 KB`), sub-microsecond (`0.08–0.61 µs/call` in native C99; `1.6M–12.3M calls/sec` per CPU core) `int8` calibrated sparse predictors for **MoE LLMs, general Machine Learning (Selective Prediction & Model Cascading), Storage/NVMe prefetching, Edge CDN caching, Fraud/Cyber triage, and RecSys feature stores**.
+**`exlt-v2`** (*Exactor Logistic Transition v2*) is a standalone, pip-installable library (requiring only `numpy>=1.24`) for building **Continuous Certainty Islands** — compact, calibrated, white-box predictors with explicit abstention in the *Ocean of Uncertainty*.
+
+It provides **two clean predictors** sharing the exact same 3-zone philosophy:
+
+1. **`ContinuousCertaintyPredictor` (`EXLT v2`, `int8`, `0.08–0.61 µs/call` in C99):**
+   For **sparse binary / ID streams** (MoE LLM expert prefetching in `llama.cpp`, NVMe/DB pages, Edge CDN routes, RecSys shards, binary telemetry).
+2. **`RealCertaintyPredictor` (`RealEXLT`, 100% White-Box):**
+   For **continuous & mixed real-valued tabular data** ($x \in \mathbb{R}^d$: amounts, frequencies, sensors, credit/risk). Combines supervised 1D thermometer cuts + compact 2–3 condition geometric Box Islands + per-sample `.explain(x)` reason codes.
 
 ---
 
@@ -101,7 +108,32 @@ print("Hotness Guard Island  (p>=0.70):", pred.high_certainty_ids)
 print(f"Ocean Skipped (expf avoided): {pred.ocean_skip_pct:.1f}%")
 ```
 
-### 2. Command-Line Interface (`exlt`)
+### 2. Real-Valued Tabular Data in 100% White-Box (`RealCertaintyPredictor`)
+
+For continuous/mixed features ($x \in \mathbb{R}^d$), `RealCertaintyPredictor` learns supervised thermometer thresholds + residual geometric Box Islands with zero extra dependencies:
+
+```python
+from exlt import RealCertaintyPredictor
+
+model = RealCertaintyPredictor.fit(
+    X_train, y_train,
+    feature_names=["income", "debt_ratio", "age", "late_payments"],
+    max_splits=6,
+    n_islands=24,
+    min_conf=0.65,
+    hot_conf=0.85,
+)
+
+# 1. Partition into High-Certainty Fast-Path vs. Ocean of Uncertainty
+zones = model.predict_zones(X_test)
+print("Fast-path coverage:", zones["fast_path"].mean())
+
+# 2. 100% White-Box per-sample audit explanation
+exp = model.explain(X_test[0], top_k=3)
+print(exp.zone, exp.prob, exp.top_positive_reasons, exp.top_negative_reasons)
+```
+
+### 3. Command-Line Interface (`exlt`)
 
 ```bash
 # Run the built-in reproducible benchmark suite (MoE latency, baselines, int8 fidelity, sweep)
@@ -173,6 +205,16 @@ When integrated with `cudaHostRegister` + GPU stream-ordered DMA (`demand_done_e
 
 > Why `Markov-1` scores `0.0%` on multi-step domains at `conf >= 0.65`: when single-step signals are noisy (e.g., decoy fraud flags or shared CDN entrypoints), no individual step-`t` feature alone exceeds `65%` certainty — certainty only emerges by combining additive evidence across `(t, t-1, t-2)`.
 
+### 6. Real-Valued Public Datasets (`RealCertaintyPredictor` vs 250-Tree `GBDT`, OpenML)
+
+Replacing blind quantile bins with **supervised thermometer cuts + 32 geometric Box Islands** closes the gap on continuous tabular data while staying **100% white-box**:
+
+| Public OpenML Dataset | `EXLT v2` (blind quantiles) | **`RealCertaintyPredictor` (100% White-Box)** | 250-Tree `GBDT` (black-box) | 3-Stage Cascade (`RealEXLT → GBDT`) |
+|---|---:|---:|---:|---|
+| **`Spambase`** *(4,601 emails, 57 continuous)* | `88.06%` (`AUC 0.940`) | **`94.90%`** *(sup. cuts, `ECE 0.013`)* | `94.68%` (`ECE 0.022`) | **`94.68%`** (`88.9%` fast @ `97.68%`) |
+| **`German Credit`** *(1,000 apps, mixed)* | `74.00%` (`AUC 0.755`) | **`78.50%`** *(+5.5 pp vs GBDT, `F1 85.0%`)* | `73.00%` (`ECE 0.151`) | `74.00%` (`37.0%` fast @ `86.49%`) |
+| **`PhishingWebsites`** *(11,055 URLs, cyber)* | `93.89%` (`AUC 0.989`) | **`94.39%`** (`AUC 0.9892`, `ECE 0.015`) | **`97.33%`** (`AUC 0.997`) | **`97.01%`** (`85.6%` fast @ `98.57%`) |
+
 ---
 
 ## Examples & Documentation
@@ -180,11 +222,12 @@ When integrated with `cudaHostRegister` + GPU stream-ordered DMA (`demand_done_e
 | Resource | Description |
 |---|---|
 | [`docs/CONCEPTS.md`](docs/CONCEPTS.md) | Mathematical foundations of Continuous Certainty Islands, 3-zone partitioning, early logit cutoff, and stream-ordered DMA |
-| [`docs/USE_CASES.md`](docs/USE_CASES.md) | General Machine Learning (Selective Prediction, Model Cascading) & non-LLM Systems recipes (NVMe, CDN, Fraud, RecSys) |
+| [`docs/USE_CASES.md`](docs/USE_CASES.md) | General Machine Learning (Selective Prediction, Model Cascading, Real-Valued White-Box) & non-LLM Systems recipes |
 | [`docs/WIRE_FORMAT.md`](docs/WIRE_FORMAT.md) | Byte-level `.exlt` v2 binary specification & reference C99 reader/evaluator |
-| [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Full reproducible benchmark tables across LLMs and 5 non-LLM domains |
-| [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | Complete Python API and `exlt` CLI documentation |
-| [`examples/quickstart_continuous_islands.py`](examples/quickstart_continuous_islands.py) | Self-contained 5-minute walkthrough of training, saving, zone partitioning & calibration |
+| [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Full reproducible benchmark tables across LLMs, real OpenML datasets, and 5 non-LLM domains |
+| [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | Complete Python API (`ContinuousCertaintyPredictor`, `RealCertaintyPredictor`) and `exlt` CLI docs |
+| [`examples/quickstart_continuous_islands.py`](examples/quickstart_continuous_islands.py) | Self-contained 5-minute walkthrough of sparse training, saving, zone partitioning & calibration |
+| [`examples/real_valued_whitebox.py`](examples/real_valued_whitebox.py) | Real-valued tabular `RealCertaintyPredictor` with `.explain(x)` white-box reason codes |
 | [`examples/ml_selective_cascade.py`](examples/ml_selective_cascade.py) | General ML selective prediction & `< 0.5 µs` fast-path model cascade (Fraud/Cyber triage) |
 | [`examples/hybrid_exactor_exlt_gbdt.py`](examples/hybrid_exactor_exlt_gbdt.py) | Hybrid `exactor.tech` XOR feature discovery + `EXLT v2` (`int8`) + 250-tree GBDT cascade |
 | [`examples/cross_domain_showcase.py`](examples/cross_domain_showcase.py) | Runs all 5 non-LLM benchmarks (NVMe, CDN, Fraud, RecSys, Real Python Stdlib stream) |

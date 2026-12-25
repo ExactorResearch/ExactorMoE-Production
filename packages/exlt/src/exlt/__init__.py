@@ -34,18 +34,22 @@ from .core import (
 )
 from .mct1 import load_raw_capture_dir, parse_mct1, train_from_layer_ids, train_from_mct1
 from .native import native_available
+from .real import BoxIsland, RealCertaintyPredictor, RealPredictionExplanation
 
 __version__ = "0.1.0"
 
 __all__ = [
     "EXLT_MAGIC",
     "EXLT_VERSION",
+    "BoxIsland",
     "CalibrationMetrics",
     "ContinuousCertaintyPredictor",
     "DomainDataset",
     "ExltSidecar",
     "IslandPrediction",
     "Markov1Baseline",
+    "RealCertaintyPredictor",
+    "RealPredictionExplanation",
     "StaticHotBaseline",
     "bench_latency",
     "benchmark_domain",

@@ -12,6 +12,7 @@ import pytest
 from exlt import (
     ContinuousCertaintyPredictor,
     ExltSidecar,
+    RealCertaintyPredictor,
     benchmark_domain,
     evaluate_baselines,
     generate_synthetic_moe_trace,
@@ -239,4 +240,46 @@ def test_real_python_stdlib_non_llm_stream():
     res = benchmark_domain(ds, steps=40)
     assert res["metrics"]["exlt_3step"]["ece"] < 0.05
     assert res["metrics"]["exlt_3step"]["ocean_skip_pct"] > 80.0
+
+
+def test_real_certainty_predictor_whitebox_and_roundtrip(tmp_path: Path):
+    rng = np.random.default_rng(77)
+    n = 900
+    x0 = rng.lognormal(10.0, 0.5, size=n).astype(np.float32)
+    x1 = rng.uniform(0.0, 1.0, size=n).astype(np.float32)
+    x2 = rng.integers(0, 5, size=n).astype(np.float32)
+    X = np.column_stack([x0, x1, x2])
+    logit = 2.4 * (np.log1p(x0) - 10.0) - 6.0 * (x1 - 0.5) + 4.0 * ((x1 < 0.35) & (x2 >= 2))
+    y = (rng.random(n) < (1.0 / (1.0 + np.exp(-logit)))).astype(np.float32)
+
+    model = RealCertaintyPredictor.fit(
+        X[:720], y[:720],
+        feature_names=["income", "risk_ratio", "tier"],
+        max_splits=5,
+        n_islands=12,
+        min_conf=0.65,
+        hot_conf=0.80,
+    )
+    zones = model.predict_zones(X[720:])
+    acc = float(((zones["probs"] >= 0.5) == y[720:]).mean())
+    assert acc >= 0.75
+    assert len(model.islands) >= 1
+    if np.any(zones["fast_path"]):
+        fast_acc = float(((zones["probs"][zones["fast_path"]] >= 0.5) == y[720:][zones["fast_path"]]).mean())
+        assert fast_acc >= acc
+
+    exp = model.explain(X[720], top_k=3)
+    assert 0.0 <= exp.prob <= 1.0
+    assert exp.zone in {
+        "HIGH_CERTAINTY_POS",
+        "HIGH_CERTAINTY_NEG",
+        "CERTAINTY_ISLAND_POS",
+        "CERTAINTY_ISLAND_NEG",
+        "OCEAN_OF_UNCERTAINTY",
+    }
+
+    out = tmp_path / "real_model.json"
+    model.save(out)
+    reloaded = RealCertaintyPredictor.load(out)
+    assert np.allclose(zones["probs"], reloaded.predict_proba(X[720:]), atol=1e-6)
 
