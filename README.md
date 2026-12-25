@@ -5,21 +5,21 @@
 
 Does your laptop have 16 GB of RAM and a 4 GB NVIDIA GPU? You can now run a 30B-parameter MoE model (Qwen3-30B-A3B) locally with a 32,000-token context window for coding in your IDE — with zero quality loss.
 We just released ExactorMoE v3.1 on top of llama.cpp:
-• Real speed on an everyday laptop: 10.6–12.0 tok/s generation and 210–255 tok/s prompt prefill (+26% to +46% faster than stock llama.cpp).
-• 0% quality loss: Bit-exact identical output to running the full model in VRAM, with no model retraining.
+- Real speed on an everyday laptop: 10.6–12.0 tok/s generation and 210–255 tok/s prompt prefill (+26% to +46% faster than stock llama.cpp).
+- 0% quality loss: Bit-exact identical output to running the full model in VRAM, with no model retraining.
 
 What did we build on top of llama.cpp?
 
-• Cross-layer expert prediction (EXLT v2 / EXDR, 2.2 MB): Predicts in ~1.5 µs which experts the next layer will need before a cache miss occurs.
-• Pinned & GPU stream-ordered DMA (cudaHostRegister + demand_done_event): Prevents speculative transfers from contending with critical-path misses on the PCIe bus, hiding copies inside the GPU compute window.
-• Architecture-agnostic training (MCT1) & zero-config launcher: Works across different MoE architectures (validated on both Qwen3-30B-A3B and DeepSeek-Coder-V2-Lite) and auto-tunes to your hardware.
+- Cross-layer expert prediction (EXLT v2 / EXDR, 2.2 MB): Predicts in ~1.5 µs which experts the next layer will need before a cache miss occurs.
+- Pinned & GPU stream-ordered DMA (cudaHostRegister + demand_done_event): Prevents speculative transfers from contending with critical-path misses on the PCIe bus, hiding copies inside the GPU compute window.
+- Architecture-agnostic training (MCT1) & zero-config launcher: Works across different MoE architectures (validated on both Qwen3-30B-A3B and DeepSeek-Coder-V2-Lite) and auto-tunes to your hardware.
 
 Does your machine qualify? Try it in minutes:
 
-• OS: Ubuntu or Windows with WSL2
-• RAM: 15–16 GB or more (32 GB+ unlocks higher quantizations)
-• GPU: NVIDIA with 4 GB VRAM or more (tested on RTX 500 Ada 4 GB; CPU-only mode also supported)
-• Disk: ~15 GB free for Qwen3-30B-A3B-Q3_K_S (13.3 GB)
+- OS: Ubuntu or Windows with WSL2
+- RAM: 15–16 GB or more (32 GB+ unlocks higher quantizations)
+- GPU: NVIDIA with 4 GB VRAM or more (tested on RTX 500 Ada 4 GB; CPU-only mode also supported)
+- Disk: ~15 GB free for Qwen3-30B-A3B-Q3_K_S (13.3 GB)
 
 1. Install and launch the local server in 3 commands:
 
