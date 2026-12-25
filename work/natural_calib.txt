@@ -1,0 +1,2096 @@
+# `exactorweb-old` — Interfaz Web Histórica del Motor Exactor
+
+!!! warning "Estado del Proyecto: DEPRECADO / REFERENCIA HISTÓRICA"
+    `exactorweb-old` es la **interfaz web histórica** del motor de minimización booleana **Exactor**. El sufijo `-old` en su nombre refleja su condición de **artefacto superado** dentro del monorepo Rush. Se conserva como **referencia de UX, contratos de tipos y flujo de datos** para las generaciones posteriores del frontend Exactor. No debe desplegarse en producción sin una revisión de seguridad y migración previa.
+
+!!! info "Ficha Taxonómica"
+    | Atributo | Valor |
+    |---|---|
+    | **Categoría** | `exactor` |
+    | **Ruta en docs** | `exactor/exactorweb-old.md` |
+    | **Tipo** | Frontend SPA (Vite + React + TypeScript) |
+    | **Backend** | Serverless mínimo (Vercel-style) |
+    | **Estado** | Deprecado / Referencia histórica |
+    | **Integraciones Rush** | Exactor Core, LPU Hardware / ESP32-C6 (declarada, no materializada) |
+    | **Package name** | `lpu-nva-006.009` |
+
+---
+
+## 1. Propósito Nuclear
+
+`exactorweb-old` resuelve un problema concreto: **eliminar la barrera de acceso al motor Exactor**. Antes de este proyecto, interactuar con el simplificador booleano requería operar la CLI o el binario Rust subyacente. Esta SPA expone:
+
+- Un **panel interactivo de entrada** (`InputPanel.tsx`) donde el usuario introduce minterms y condiciones *don't-care*.
+- Un **panel de resultados** (`ResultsPanel.tsx`) que devuelve expresiones minimizadas en formato SOP/POS, mapas de Karnaugh y representaciones exportables.
+- Una **capa comercial temprana** (pre-orders, bug bounty, whitepaper, manifiesto, roadmap) que convirtió el proyecto en **vitrina pública y canal de monetización** del ecosistema Rush antes de su consolidación.
+
+!!! note "Rol en el Ecosistema Rush"
+    `exactorweb-old` funcionó como **fachada pública del motor Exactor** durante la fase de validación de producto. Su valor actual reside en:
+    
+    1. **`types.ts`** — contratos de tipos reutilizables (`SimplificationRequest`, `SimplificationResult`, `MintermInput`).
+    2. **`utils/logic.ts` y `utils/circuit.ts`** — lógica de manipulación booleana migrable.
+    3. **`InputPanel.tsx` / `ResultsPanel.tsx`** — patrones de UX validados con usuarios reales.
+
+---
+
+## 2. Arquitectura de Capas
+
+El proyecto sigue un patrón **monolítico-frontend con backend serverless mínimo**, típico de un scaffold Vite + React + TypeScript.
+
+```mermaid
+flowchart TB
+    subgraph Cliente["🖥️ Capa de Presentación (React SPA)"]
+        App[App.tsx]
+        Landing[LandingPage.tsx]
+        Nav[Navbar.tsx]
+        Input[InputPanel.tsx]
+        Results[ResultsPanel.tsx]
+        Modals["Modales de Negocio<br/>(PreOrder, BugBounty, WhitePaper,<br/>Manifesto, Roadmap, Auth, Settings)"]
+        Cyber[ui/CyberComponents.tsx]
+    end
+
+    subgraph Servicios["⚙️ Capa de Servicios"]
+        ApiSvc[services/api.ts]
+        AiSvc[services/ai.ts]
+        AuthSvc[services/auth.ts]
+        PaySvc[services/payment.ts]
+    end
+
+    subgraph Dominio["🧮 Capa de Dominio / Lógica"]
+        Logic[utils/logic.ts]
+        Circuit[utils/circuit.ts]
+        Exporters[utils/exporters.ts]
+        Report[utils/report.ts]
+    end
+
+    subgraph Contratos["📐 Contratos de Tipos"]
+        Types[types.ts<br/>MintermInput · SimplificationRequest<br/>SimplificationResult · HistoryEntry<br/>User · AuthState · ValidationState]
+    end
+
+    subgraph Backend["☁️ Backend Serverless"]
+        Webhook["api/payments/webho
+
+#include "models.h"
+#include "../llama-memory-hybrid-iswa.h"
+#include "../llama-memory-hybrid.h"
+
+void llama_model_lfm2moe::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func);
+
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
+    }
+
+    switch (hparams.n_layer()) {
+        case 24: type = LLM_TYPE_8B_A1B;  break;
+        case 40: type = LLM_TYPE_24B_A2B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_lfm2moe::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM_LFM2, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        const bool is_moe_layer = i >= static_cast<int>(hparams.n_layer_dense_lead);
+
+        // ffn/moe is same for transformer and conv layers
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+        if (is_moe_layer) {
+            GGML_ASSERT(n_expert && n_expert_used);
+            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i),  {n_embd, n_expert}, 0);
+            layer.ffn_gate_exps   = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, hparams.n_ff_exp(), n_expert}, 0);
+            layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {hparams.n_ff_exp(),   n_embd, n_expert}, 0);
+            layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", i),   {n_embd, hparams.n_ff_exp(), n_expert}, 0);
+            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
+        } else {  // dense
+            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+        }
+
+        // for operator_norm
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        if (!hparams.is_recr(i)) {
+            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+            GGML_ASSERT(n_embd_v_gqa == n_embd_k_gqa);
+
+            create_tensor_qkv(layer, i, n_embd, n_embd, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
+
+            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+        } else {
+            layer.shortconv.conv   
+
+#include "models.h"
+#include "llama-impl.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-recurrent.h"
+
+#include <algorithm>
+#include <cinttypes>
+
+// bad metadata must be catchable: GGML_ASSERT aborts the whole process
+static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+    if (value == 0) {
+        throw std::runtime_error(format("%s must be greater than zero, got %u", ml.llm_kv(kid).c_str(), value));
+    }
+}
+
+// get_arr() copies a short array as-is, leaving a zero tail the n-gram hash silently drops
+static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32_t n_min) {
+    uint32_t n_arr = 0;
+    ml.get_arr_n(kid, n_arr, true);
+    if (n_arr < n_min) {
+        throw std::runtime_error(format("%s has %u entries, but at least %u are required",
+                                        ml.llm_kv(kid).c_str(), n_arr, n_min));
+    }
+}
+
+void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
+    ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+
+    ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+
+    ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+    ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+    ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+    ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+    ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+    qwen4exp_require_nonzero(ml, LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+    qwen4exp_require_nonzero(ml, LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+    qwen4exp_require_nonzero(ml, LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+    qwen4exp_require_nonzero(ml, LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+    qwen4exp_require_nonzero(ml, LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+    // HC; low_rank is qwen4exp-specific, DeepSeek-V4 leaves it absent (full rank)
+    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,    hparams.dsv4_hc_mult);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank);
+    // a count of 1 has nothing to mix: transformers configuration_qwen4_exp.py:196, vLLM
+    // config.py:49 and SGLang configs/qwen4_exp.py:38 all raise on hc_count <= 1
+    if (hparams.dsv4_hc_mult <= 1) {
+        throw std::runtime_error(format("%s must be greater than one, got %u",
+                                        ml.llm_kv(LLM_KV_HYPER_CONNECTION_COUNT).c_str(), hparams.dsv4_hc_mult));
+    }
+    qwen4exp_require_nonzero(ml, LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank);
+    hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;
+
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+    qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+    qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+    qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+    ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n
+
+#include "models.h"
+
+void llama_model_llama4::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,   hparams.n_moe_layer_step);
+
+    const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+    if (found_swa && hparams.n_swa == 0) {
+        hparams.swa_type             = LLAMA_SWA_TYPE_NONE;
+        hparams.n_no_rope_layer_step = hparams.n_layer(); // always use rope
+    } else {
+        hparams.swa_type                = LLAMA_SWA_TYPE_CHUNKED;
+        hparams.n_swa                   = 8192;
+        hparams.n_attn_temp_floor_scale = 8192;
+        hparams.f_attn_temp_scale       = 0.1f;
+        hparams.f_attn_temp_offset      = 1.0f;
+
+        load_swa_pattern(ml, 4); // pattern: 3 chunked - 1 full
+
+        hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+        ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+    }
+
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        hparams.rope_pattern[il] = (il + 1) % hparams.n_no_rope_layer_step != 0;
+    }
+
+    switch (hparams.n_expert) {
+        case 0: {
+            // MobileLLM (no MoE)
+            switch (hparams.n_embd) {
+                case 2048: type = LLM_TYPE_140M; break;
+                case 4096: type = LLM_TYPE_360M; break;
+                case 6144: type = LLM_TYPE_950M; break;
+                default:   type = LLM_TYPE_UNKNOWN;
+            }
+        } break;
+        case 16:  type = LLM_TYPE_17B_16E; break;
+        case 128: type = LLM_TYPE_17B_128E; break;
+        default:  type = LLM_TYPE_UNKNOWN;
+    }
+
+    hparams.use_kq_norm = type != LLM_TYPE_17B_128E;
+}
+
+void llama_model_llama4::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    if (n_expert == 0) {
+        throw std::runtime_error(arch_name() + " model cannot have zero experts");
+    }
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+    // if output is NULL, init from the input tok embed
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        const bool is_moe_layer = hparams.n_moe_layer_step > 0 && (i + 1) % hparams.n_moe_layer_step == 0;
+
+        auto & layer = layers[i];
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+        layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+
+        if (is_moe_layer) {
+            const int64_t n_ff_exp = hparams.n_ff_exp();
+
+            layer.ffn_gate_inp  = create_tensor(tn(LLM
+
+# Plano de control cloud (`satguardian-cloud-service`)
+
+!!! info "Fuente de esta ficha"
+    Auditada contra `satguardian/`. ~70 rutas HTTP registradas en `src/main.rs:382-456` y 23 migraciones SQL. Cada cifra citada tiene archivo y línea.
+
+## Identidad
+
+| Campo | Valor | Verificado en |
+|---|---|---|
+| Crate | `satguardian-cloud-service` v`0.2.0` | `Cargo.toml:2-4` |
+| Framework | `axum 0.7.5` con `multipart` | `Cargo.toml:8` |
+| Persistencia | `sqlx 0.7` (`sqlite`, `uuid`, `macros`) | `Cargo.toml:17` |
+| Seguridad | `bcrypt` (`:18`), `jsonwebtoken 9.2` (`:19`) | `Cargo.toml:18-19` |
+| OpenAPI | `utoipa 4.2` + `swagger-ui 6.0` | `Cargo.toml:29-30` |
+| Motor booleano | `exactor-core-v128` **por ruta** `../exactor-core-v128` | `Cargo.toml:33` |
+| Workspace | `[workspace]` propio | `Cargo.toml:36` |
+| Frontend | `package.json` con PayPal SDK y react-router, **sin `scripts`** | `package.json` |
+
+!!! warning "Falta el campo `license`"
+    `Cargo.toml` no declara licencia. El Edge WAF sí (`MIT OR Apache-2.0`); el plano cloud es proprietary y debería decirlo explícitamente antes de publicarse en un registro.
+
+La dependencia por ruta (`:33`) acopla el servicio al monorepo: no se puede construir `satguardian/` de forma aislada sin `exactor-core-v128/` al lado.
+
+## Rutas HTTP
+
+Registro central en `src/main.rs:382-456`, ordenado por bloque funcional:
+
+| Bloque | Rutas | Línea |
+|---|---|---|
+| Sonda | `GET /health` | `:383` |
+| **Motor** | `POST /api/simplify` · `/api/train` · `/api/predict` | `:384-386` |
+| Autenticación | 11 rutas (registro, acceso, recuperación, verificación de correo) | `:387-396` |
+| Sesión y claves | `refresh`, `logout`, `api-keys`, `balance` | `:437-442` |
+| Pagos PayPal | 3 rutas | `:397-399` |
+| Versión | `GET /satapi/version` | `:402` |
+| Creem | 5 rutas | `:408-412` |
+| Whitelist | 4 rutas | `:414-417` |
+| Waitlist | 2 rutas | `:418-419` |
+| Historial | `GET`/`POST`/`DELETE` | `:420-422` |
+| Facturación | 4 rutas | `:424-427` |
+| Administración | 7 rutas | `:429-435` |
+| Trabajos asíncronos | 5 rutas | `:444-448` |
+| Reunión | `meeting` | `:449` |
+| Solicitudes SU | 4 rutas | `:451-454` |
+| **Derechos del Edge** | `GET /api/edge/entitlement` | `:456` |
+
+`/api/edge/entitlement` es la pieza que cierra el ciclo comercial: el proxy local la consulta para saber cuántas Security Units le quedan antes de escalar una minimización. Está implementada aquí y consumida desde `exactor-waf-guardian/src/cloud/satguardian_client.rs:40-51`.
+
+Los handlers están anotados con `#[utoipa::path]`, lo que genera la OpenAPI servida por swagger-ui: `simplify.rs:516`, `:749`, `:843`; `auth.rs:257`…`:1110`; `creem.rs:173`…`:783`.
+
+## Modelo de datos y esquema
+
+`src/models.rs`:
+
+| Tipo | Campos | Línea |
+|---|---|---|
+| `User` | `id`, `email`, `password_hash`, `role`, `subscription_status`, `subscription_tier`, `expires_at`, `created_at` | `:7` |
+| `Payment` | — | `:45` |
+| `Claims` (JWT) | — | `:60` |
+| `MarketplaceItem` | — | `:72` |
+| `SimplificationHistory` | — | `:129` |
+| `Project` / `ProjectChannel` | — | `:185`, `:197` |
+| `AdminStats` | — | `:312` |
+| DTOs de SU y whitelist | — | `:325-387` |
+
+`User` está verificado contra la migración inicial: `migrations/20251213133500_initial_schema.sql:1-9`.
+
+**23 migraciones** (`20251213133500_initial_schema.sql` → `20261101000000_auth_hardening.sql`) que crean: `users`, `payments`, `waitlist_entries`, `paypal_preorders`, `su_grants`, `su_consumptions`, `password_reset_tokens`, `email_events`, `market
+
+# Kit de despliegue (`satguardian-deploy`)
+
+!!! info "Fuente de esta ficha"
+    Auditada contra `satguardian-deploy/`. Es un kit de entrega, no un crate: **no tiene `Cargo.toml`**. Su materia prima son binarios precompilados, contenedores, unidades de systemd e instaladores nativos.
+
+## Naturaleza
+
+| Componente | Detalle | Verificado en |
+|---|---|---|
+| Código fuente | **ninguno** (`Cargo.toml` inexistente) | raíz del repo |
+| Binarios | `bin/satguardian-cloud-service`, `bin/exactor-waf-guardian`, `bin/migrate`, `bin/gen_hash` — ELF x86-64 verificados, *not stripped* | `bin/` |
+| Migraciones | 23 ficheros SQL (casi idénticos a los del repo cloud, con divergencia: ver más abajo) | `migrations/` |
+| Imagen | `ubuntu:22.04`, copia `bin/` y `migrations/`, `EXPOSE 3000 8080`, `CMD satguardian-cloud-service 0.0.0.0 3000` | `Dockerfile:1`, `:35` |
+| Orquestación | `docker-compose.yml` y `docker-compose.client.yml` | raíz |
+| Servicio | `satguardian-waf.service` | raíz |
+| Instaladores | `install.ps1`, `install-native.sh`, `deploy.sh`, `deploy-docker.sh`, `protect-client.sh` | raíz |
+| Banco de pruebas | `satguardian_benchmark.py` | raíz |
+
+## Topología del `docker-compose`
+
+Dos servicios, y la distinción es la que sostiene el modelo comercial:
+
+- **`satguardian-cloud`** en el puerto **interno** 3000 — la síntesis de matrices en Security Units.
+- **`satguardian-waf`** lanzado como `exactor-waf-guardian proxy -l 0.0.0.0:8080 -u http://satguardian-cloud:3000 -m block -s`, **publicado únicamente en `127.0.0.1:8080`**.
+
+Que el WAF escuche en bucle invertido dentro de la infraestructura del cliente y no exponga un puerto público hacia nosotros es la demostración técnica de la regla de producto: **no alojamos ni intermediamos tráfico**. El Edge WAF corre 100 % soberano en la máquina del cliente; el cloud solo ve matrices de reglas, nunca peticiones.
+
+!!! danger "Modo obsoleto: bastión DNS CNAME"
+    `satguardian-deploy/CLIENT_PROTECTION_GUIDE.md:8` describe una modalidad en la que el cliente apunta un **CNAME a servidores de SATGuardian**. Esa modalidad **está prohibida por la política comercial vigente** y queda **anulada por esta ficha**: nosotros no cobramos por tráfico ni intermediamos peticiones. Mientras el texto original siga en el repositorio, un comercial puede leerlo y venderlo. Acción pendiente: reescribir `CLIENT_PROTECTION_GUIDE.md` alrededor de los tres métodos legítimos.
+
+## Los tres métodos de despliegue oficiales
+
+#### 1. Autónomo (menor fricción, para POC)
+
+```bash
+satguardian-waf --listen 0.0.0.0:443 --upstream 127.0.0.1:8080
+```
+
+Binario Rust autocontenido: sin compiladores, sin dependencias externas, sin contenedores.
+
+#### 2. Proxy inverso ante Nginx / Apache / IIS
+
+En Windows, servicio nativo registrado con `install.ps1`, que:
+
+- busca el binario en `satguardian-deploy/bin/` (`:57-74`);
+- si no está, intenta `cargo build --release -j 1` (`:78`);
+- en su defecto, descarga `https://satguardian.tech/releases/satguardian-windows-x86_64.exe` (`:90`);
+- registra el servicio con `sc.exe create` (`:180`).
+
+!!! warning "La URL de release todavía no es verificable"
+    `install.ps1:90` apunta a `https://satguardian.tech/releases/satguardian-windows-x86_64.exe`. No hay en el repositorio ninguna prueba de que ese objeto exista en el servidor. Antes de publicar el instalador, hay que comprobar la descarga o retirar la rama remota; un cliente que ejecute `install.ps1` sin binario local obtendrá un fallo difícil de diagnosticar.
+
+#### 3. Sid
+
+#include "models.h"
+
+#include <algorithm> // std::max
+
+void llama_model_nemotron_h::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+    ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+    ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+    ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+    ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+    // A layer is recurrent IFF the n_head_kv value is set to 0 and
+    // the n_ff value is set to 0. Appended MTP blocks are dense (non-recurrent)
+    for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
+        hparams.is_recr_impl[i] = i < hparams.n_layer() && hparams.n_head_kv(i) == 0 && hparams.n_ff(i) == 0;
+    }
+
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps); // MTP head final_layernorm
+    if (!ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps, false)) {
+        hparams.f_norm_rms_eps = hparams.f_norm_eps;
+    }
+
+    // Puzzle models set a different expert FFN size per layer
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
+    ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp,      false);
+    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared, false);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+    ml.get_key(LLM_KV_MOE_LATENT_SIZE,                   hparams.moe_latent_size, false);
+
+    switch (hparams.n_layer()) {
+        case 52: type = LLM_TYPE_31B_A3_5B; break; // Nemotron-H_MOE 31B
+        case 56: type = LLM_TYPE_9B; break;
+        case 88:
+            {
+                // Nemotron 3 Super (uniform MoE) and Nemotron 3 Puzzle (per-layer
+                // heterogeneous MoE) both have 88 layers; the per-layer top-k array
+                // is the discriminator.
+                bool heterogeneous = false;
+                for (uint32_t i = 1; i < hparams.n_layer(); ++i) {
+                    heterogeneous |= hparams.n_expert_used_arr[i] != hparams.n_expert_used_arr[0];
+                }
+                type = heterogeneous ? LLM_TYPE_75B_A9B : LLM_TYPE_120B_A12B;
+            } break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_nemotron_h::load_arch_tensors(llama_model_loader & ml) {
+    LLAMA_LOAD_LOCALS;
+
+    const auto nf = nextn_flags(ml);
+    const int trunk_flags = nf.trunk;
+    const int mtp_flags   = nf.mtp;
+
+    // mamba2 Mixer SSM params
+    // NOTE: int64_t for tensor dimensions
+    const int64_t d_conv     = hparams.ssm_d_conv;
+    const int64_t d_inner    = hparams.ssm_d_inner;
+    const int64_t d_state    = hparams.ssm_d_state;
+    const int64_t n_ssm_head = hparams.ssm_dt_rank;
+    const int64_t n_group    = hparams.ssm_n_group;
+    const int64_t d_in_proj  = 2*d_inner + 2*n_group*d_state + n_ssm_head;
+    const int64_t moe_n_embd = hparams.moe_latent_size > 0 ? hparams.moe_latent_size : n_embd;
+
+    // embeddings
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // output
+    {
+        output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+        // if output is NULL, init from the inpu
+
+#include "models.h"
+
+void llama_model_dots1::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
+    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func, false);
+
+    switch (hparams.n_layer()) {
+        case 62: type = LLM_TYPE_142B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_dots1::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+    const int64_t n_expert_shared = hparams.n_expert_shared;
+
+    const int64_t n_ff_exp        = hparams.n_ff_exp();
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_head_k * n_head, n_embd_head_k * n_head, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+        if (i < (int) hparams.n_layer_dense_lead) {
+            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+        } else {
+            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
+            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
+
+            if (n_expert == 0) {
+                throw std::runtime_error("n_expert must be > 0");
+            }
+            if (n_expert_used == 0) {
+                throw std::runtime_error("n_expert_used must be > 0");
+            }
+
+            // MoE branch
+            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, 0);
+            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
+
+            // Shared expert branch
+            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
+            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_
+
+# exactor-core-v128-netlist — Núcleo de minimización booleana exacta en modo netlist/BitVec
+
+> **Versión auditada:** `0.3.0` según `exactor-core-v128-netlist/Cargo.toml:3` (comprobado el 2026-12-12).
+
+!!! abstract "Ficha Técnica del Módulo"
+    **Identificador de repositorio:** `exactor-core-v128-netlist` · **Marca usada en el README:** «Exactor-Core» (`exactor-core-v128-netlist/README.md:2`)
+    **Pilar en la vitrina:** `engine` · **Licencia:** MIT (`exactor-core-v128-netlist/Cargo.toml:6`)
+
+## Identidad
+
+| Campo | Valor | Verificado en |
+|---|---|---|
+| Crate | `exactor-core-v128-netlist`, 0.3.0, Rust 2021 | `exactor-core-v128-netlist/Cargo.toml:2-4` |
+| Descripción | minimización booleana exacta, bitwise, paralela, en Rust puro | `exactor-core-v128-netlist/Cargo.toml:8` |
+| Perfil release | `lto=true`, `codegen-units=1`, `panic=abort` | `exactor-core-v128-netlist/Cargo.toml:12-16` |
+| Features | `std` (default), `gpu` (`exactor-core-v128-netlist/Cargo.toml:66`), `license` (`:69`), `net` (`:85`), `blockchain-tracking` | `exactor-core-v128-netlist/Cargo.toml:50-85` |
+| **No tiene** `gpu-native` | la feature del fork GPU no existe aquí | `exactor-core-v128-netlist/Cargo.toml:50-85` |
+| Historial | **95 commits**, 2025-11-21 → 2026-11-29 (`ea7b8bc`) | `git -C exactor-core-v128-netlist log` |
+| Tests Rust | **129** atributos `#[test]` | `grep -r "#\[test\]" src tests` |
+| Benchmarks versionados | 6 artefactos (csv/jsonl/json) | `git -C exactor-core-v128-netlist ls-files` |
+
+## Qué hace
+
+Es la encarnación **escalable en variables** del motor: representa cada función como claves
+`BitVec` de hasta 128 bits, de modo que **el espacio 2ⁿ nunca se materializa** — sólo existen los
+minterms dados. Por eso el tiempo depende del número y la estructura de los minterms, no del recuento
+de variables (`exactor-core-v128-netlist/README.md:42`), que es exactamente la propiedad que
+sostiene la promesa comercial de "128 variables" del SaaS.
+
+Devuelve cubrimientos **funcionalmente exactos** (todo minterm ON cubierto, ningún OFF cubierto) y
+**conserva la estructura XOR/ESOP de forma nativa**, lo que permite exportar GXOR en lugar de una
+suma de productos plana.
+
+## Tamaño real
+
+| Componente | Valor | Detalle |
+|---|---|---|
+| Rust | **20.679 líneas** en 32 archivos `src/` | `find exactor-core-v128-netlist/src -name "*.rs"` |
+| Ejemplos | **15** | `exactor-core-v128-netlist/examples/` (`esop_scaling.rs`, `complexity_probe.rs`, `minimality_probe.rs`, `esop_headtohead.rs`, `scale_limits.rs`…) |
+| Benchmarks | 73 filas | `exactor-core-v128-netlist/benchmarks/paper_results.csv` |
+| Head-to-head | 1.095 B de referencia Exorcism-4 + JSONL propio | `exactor-core-v128-netlist/tests/fixtures/exorcism_headtohead_ref.json`, `benchmarks/esop_headtohead.jsonl` |
+
+## 🟢 MEDIDO (artefactos commiteados = publicables)
+
+Todas las cifras proceden de probes incluidos en el repo y citan su hardware: laptop Ryzen 7 3750H,
+6 GB RAM (`exactor-core-v128-netlist/README.md:56`).
+
+| Cifra | Valor | Fuente |
+|---|---|---|
+| Invarianza con las variables (1.024 minterms) | 32 vars **187 ms** · 64 → 207 · 100 → 268 · **128 → 275 ms** | `exactor-core-v128-netlist/README.md:35-40` |
+| Escala con minterms (n=12) | 100 → 3.200 minterms: **7 ms → 587 ms** (~O(m^1,4) observado, no demostrado) | `exactor-core-v128-netlist/README.md:44-46` |
+| Compresión ESOP a n=128 | bloque XOR: **1 término ESOP** vs 8 cubes SOP (~365 ms); unión de 3 cubes: 5 vs 14 (~410 ms) | `exactor-core-v128-netlist/README.md:4
+
+#include "models.h"
+
+void llama_model_deepseek::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
+
+    switch (hparams.n_ff_exp()) {
+        case 1408: type = LLM_TYPE_16B; break;
+        case 1792: type = LLM_TYPE_20B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_deepseek::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+    const int64_t n_expert_shared = hparams.n_expert_shared;
+
+
+    const int64_t n_ff_exp        = hparams.n_ff_exp();
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    // try to load output.weight, if not found, use token_embd (tied embeddings)
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    if (!output) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        create_tensor_qkv(layer, i, n_embd, n_embd, n_embd_gqa, n_embd_gqa, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+        if (i < (int) hparams.n_layer_dense_lead) {
+            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+        } else {
+            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
+
+            if (n_expert == 0) {
+                throw std::runtime_error("n_expert must be > 0");
+            }
+            if (n_expert_used == 0) {
+                throw std::runtime_error("n_expert_used must be > 0");
+            }
+
+            // MoE branch
+            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp,   n_embd, n_expert}, 0);
+            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
+
+            // Shared expert branch
+            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
+            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {        n_ff_exp * n_expert_shared, n_embd}, 0);
+            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
+        }
+    }
+}
+
+std::unique_ptr<llm_graph_context
+
+# Auto-Parser Architecture
+
+The auto-parser automatically analyzes chat templates to determine how to parse model outputs, including content, reasoning, and tool calls.
+
+## Overview
+
+The unified auto-parser uses a pure differential, compositional approach (inspired by the `git diff` algorithm) to analyze chat templates:
+
+**Core Philosophy**:
+
+- **Minimize Hardcoded Patterns**: All markers extracted through template comparison (the only heuristic is JSON detection to distinguish `JSON_NATIVE` from tag-based formats)
+- **Compositional Architecture**: Separate analyzer structs for reasoning, content, and tools — each responsible for its own analysis and parser construction
+
+**Analysis + Parser Building in Two Steps**:
+
+1. `autoparser::autoparser tmpl_analysis(tmpl)` — runs all differential comparisons and populates the analysis structs
+2. `autoparser::peg_generator::generate_parser(tmpl, generation_params, tmpl_analysis)` — uses the analysis to build a PEG parser and optional GBNF grammar
+
+## Data Structures
+
+All structs are defined in [common/chat-auto-parser.h](common/chat-auto-parser.h).
+
+### Top-Level: `autoparser` (main analyzer and generator)
+
+[common/chat-auto-parser.h:367-388](common/chat-auto-parser.h#L367-L388) — top-level analysis result aggregating `jinja_caps`, `reasoning`, `content`, and `tools` sub-analyses, plus `preserved_tokens` (union of all non-empty markers).
+
+### `analyze_reasoning`
+
+[common/chat-auto-parser.h:254-274](common/chat-auto-parser.h#L254-L274) — reasoning analysis result: `mode` enum, `start` marker (e.g. `<think>`), and `end` marker (e.g. `</think>`).
+
+### `analyze_content`
+
+[common/chat-auto-parser.h:280-295](common/chat-auto-parser.h#L280-L295) — content analysis result: `mode` enum, `start`/`end` markers, and `requires_nonnull_content` flag.
+
+### `analyze_tools` and its sub-structs
+
+- [common/chat-auto-parser.h:176-194](common/chat-auto-parser.h#L176-L194) — `tool_format_analysis`: `mode` enum, `section_start/end`, `per_call_start/end`, JSON field names (`function_field`, `name_field`, `args_field`, `id_field`, `gen_id_field`), and format flags (`fun_name_is_key`, `tools_array_wrapped`)
+- [common/chat-auto-parser.h:196-200](common/chat-auto-parser.h#L196-L200) — `tool_function_analysis`: `name_prefix`, `name_suffix`, `close` markers around function names
+- [common/chat-auto-parser.h:202-210](common/chat-auto-parser.h#L202-L210) — `tool_arguments_analysis`: `start/end` container markers, `name_prefix/suffix`, `value_prefix/suffix`, `separator`
+- [common/chat-auto-parser.h:212-217](common/chat-auto-parser.h#L212-L217) — `tool_id_analysis`: `pos` enum, `prefix`/`suffix` markers around call ID values
+- [common/chat-auto-parser.h:301-361](common/chat-auto-parser.h#L301-L361) — `analyze_tools`: aggregates the four sub-structs above
+
+### Enums
+
+**`reasoning_mode`**: How the template handles reasoning/thinking blocks.
+
+| Value           | Description                                                                       |
+|-----------------|-----------------------------------------------------------------------------------|
+| `NONE`          | No reasoning markers detected                                                     |
+| `TAG_BASED`     | Tag-based: `<think>...</think>` (start can be empty for delimiter-style formats)  |
+| `TOOLS_ONLY`    | Reasoning only appears in tool call responses, not plain content                  |
+
+**Generation Prompt & Reasoning Prefill**: Computed in `common_chat_templates_app
+
+#include "models.h"
+#include "llama-memory-recurrent.h"
+
+void llama_model_clover_moe::load_arch_hparams(llama_model_loader & ml) {
+    if (hparams.n_embd_head_k() != hparams.n_embd_head_v()) {
+        throw std::runtime_error("Clover requires equal key and value head sizes");
+    }
+
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT, hparams.n_expert_shared);
+    if (hparams.n_expert_shared > 0) {
+        ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
+    }
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+
+    ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+    ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+    ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+    ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+    ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+    if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.is_recr_impl, hparams.n_layer_all, false)) {
+        uint32_t full_attn_interval;
+        ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval);
+        if (full_attn_interval == 0) {
+            throw std::runtime_error("Clover requires a positive full attention interval");
+        }
+        for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
+            hparams.is_recr_impl[i] = ((i + 1) % full_attn_interval != 0);
+        }
+    }
+
+    bool has_full = false;
+    bool has_linear = false;
+    for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
+        has_full   |= !hparams.is_recr(i);
+        has_linear |=  hparams.is_recr(i);
+    }
+    if (!has_full || !has_linear) {
+        throw std::runtime_error("Clover requires both full and linear attention layers");
+    }
+
+    if (hparams.ssm_dt_rank == 0 || hparams.ssm_n_group == 0 || hparams.ssm_d_state == 0 ||
+        hparams.ssm_dt_rank % hparams.ssm_n_group != 0 ||
+        hparams.ssm_d_inner != uint64_t(hparams.ssm_d_state) * hparams.ssm_dt_rank || hparams.ssm_d_conv == 0) {
+        throw std::runtime_error("Clover has invalid gated delta net dimensions");
+    }
+
+    switch (hparams.n_layer()) {
+        case 40: type = LLM_TYPE_35B_A3B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_clover_moe::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+    }
+
+    for (int il = 0; il < n_layer; ++il) {
+        auto & layer = layers[il];
+
+        const int64_t n_ff_exp   = hparams.n_ff_exp(il);
+        const int64_t n_ff_shexp = hparams.n_ff_shexp;
+
+        const int64_t head_k_dim = hparams.ssm_d_state;
+        const int64_t head_v_dim = hparams.ssm_d_state;
+        const int64_t n_k_heads  = hparams.ssm_n_group;
+        const int64_t n_v_heads  = hparams.ssm_dt_rank;
+        const int64_t key_dim    = head_k_dim * n_k_heads;
+        const int64_t value_dim  = head_v_dim * n_v_heads;
+        const int64_t conv_dim   = key_dim * 2 + value_dim;
+
+        layer.attn_norm      = create_tensor(tn(L
+
+# `exactor-jev` — Acelerador Neuro-Simbólico de Decisión con Certainty Islands
+
+> **Versión auditada:** `2.0.13` según `exactor-jev/pyproject.toml:7` (comprobado el 2026-12-12).
+
+!!! abstract "Ficha Técnica del Módulo"
+    **Nombre canónico:** `exactor-accelerator` (paquete PyPI) · `exactor-jev` (identificador de repositorio)
+    **Versión:** `2.0.12`
+    **Categoría taxonómica:** `exactor`
+    **Ruta en el monorepo Rush:** `exactor/exactor-jev.md`
+    **Lenguaje:** Python puro (`>=3.8`, validado hasta `3.13`)
+    **Licencia:** MIT
+    **Estado:** `Development Status :: 5 - Production/Stable`
+    **Autor:** Exactor Research (`contact@exactor.tech`)
+    **Entry point CLI:** `exactor-accelerator = exactor_accelerator.api.server:main`
+
+---
+
+## 1. Resumen Ejecutivo
+
+`exactor-jev` es un **acelerador neuro-simbólico de decisión** que fusiona el motor de minimización booleana **Exactor Core** con el cliente ligero **TypeSafe AI Jev** para resolver problemas de clasificación y triaje en dominios empresariales de alta criticidad: **fraude transaccional, churn de clientes, triaje clínico, incidentes SOC/SRE y soporte conversacional**.
+
+Su diferencial arquitectónico son las **Certainty Islands** (`certainty_islands.py`): regiones topológicas del espacio de features donde la decisión es **determinísticamente segura** y puede vetarse mediante `CertaintyVetoException`. Esto elimina dos patologías endémicas de los pipelines ML tradicionales:
+
+1. **Cold-start**: el sistema no depende de un corpus etiquetado masivo para arrancar; las reglas simbólicas de Exactor Core proveen cobertura inicial.
+2. **Falta de garantías formales**: en lugar de confiar ciegamente en un clasificador estadístico, el sistema delega a Exactor la minimización booleana de reglas simbólicas y usa Jev como capa de traducción semántica, ofreciendo decisiones **auditables y explicables** vía `/api/explain` y `/api/ledger`.
+
+!!! tip "Principio Rector — Glass Box AI"
+    Toda decisión emitida por `exactor-jev` es trazable a una expresión booleana minimizada, a una isla de certeza evaluada y a una entrada en el ledger de auditoría. No hay cajas negras: el modelo estadístico subyacente (Jev/DeepSeek) actúa como **traductor semántico**, no como oráculo.
+
+---
+
+## 2. Arquitectura de Capas
+
+El proyecto es **Python puro** (sin frontend propio; la UI se sirve vía `infographic.html` y documentación estática en `docs/`), organizado en cuatro capas con responsabilidades nítidas:
+
+```mermaid
+flowchart TB
+    subgraph EXP["Capa de Exposición (HTTP)"]
+        MS["model_server.py<br/>/health · /schema<br/>/predict · /predict/batch"]
+        AS["api/server.py<br/>/api/config/tokens · /api/system/status<br/>/api/samples/catalog · /api/ingest/sample<br/>/api/exactor/rules · /api/jev/schema<br/>/api/jev/choices · /api/query<br/>/api/explain · /api/ledger"]
+    end
+
+    subgraph ORQ["Capa de Orquestación"]
+        EB["core/exactor_bridge.py<br/>Puente a Exactor Core"]
+        HC["core/hypercube.py<br/>Espacio de estados"]
+    end
+
+    subgraph TRD["Capa de Traducción / Adaptación"]
+        JS["adapter/jev_schema.py<br/>Contrato Jev"]
+        TR["adapter/translator.py<br/>Normalización simbólico↔semántico"]
+        SDK["jev_sdk.py<br/>class Jev"]
+    end
+
+    subgraph DOM["Capa de Dominio / Features"]
+        FE["feature_engine.py<br/>DomainFeatureEngine<br/>FraudFeatureEngine"]
+        CI["certainty_islands.py<br/>IslandCategory · CertaintyIslandDefinition<br/>IslandEvaluationResult · CertaintyIslandsEngi
+
+# Build llama.cpp locally
+
+The main product of this project is the `llama` library. Its C-style interface can be found in [include/llama.h](../include/llama.h).
+
+The project also includes many example programs and tools using the `llama` library. The examples range from simple, minimal code snippets to sophisticated sub-projects such as an OpenAI-compatible HTTP server.
+
+**To get the Code:**
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp
+cd llama.cpp
+```
+
+The following sections describe how to build with different backends and options.
+
+* [CPU Build](#cpu-build)
+* [BLAS Build](#blas-build)
+* [Metal Build](#metal-build)
+* [SYCL](#sycl)
+* [CUDA](#cuda)
+* [MUSA](#musa)
+* [HIP](#hip)
+* [Vulkan](#vulkan)
+* [CANN](#cann)
+* [ZenDNN](#zendnn)
+* [Arm® KleidiAI™](#arm-kleidiai)
+* [OpenCL](#opencl)
+* [Android](#android-1)
+* [OpenVINO](#openvino)
+* [Hexagon](#hexagon)
+* [Notes about GPU-accelerated backends](#notes-about-gpu-accelerated-backends)
+
+## CPU Build
+
+Build llama.cpp using `CMake`:
+
+```bash
+cmake -B build
+cmake --build build --config Release
+```
+
+**Notes**:
+
+- For faster compilation, add the `-j` argument to run multiple jobs in parallel, or use a generator that does this automatically such as Ninja. For example, `cmake --build build --config Release -j 8` will run 8 jobs in parallel.
+- For faster repeated compilation, install [ccache](https://ccache.dev/)
+- For debug builds, there are two cases:
+
+    1. Single-config generators (e.g. default = `Unix Makefiles`; note that they just ignore the `--config` flag):
+
+       ```bash
+       cmake -B build -DCMAKE_BUILD_TYPE=Debug
+       cmake --build build
+       ```
+
+    2. Multi-config generators (`-G` param set to Visual Studio, XCode...):
+
+       ```bash
+       cmake -B build -G "Xcode"
+       cmake --build build --config Debug
+       ```
+
+    For more details and a list of supported generators, see the [CMake documentation](https://cmake.org/cmake/help/latest/manual/cmake-generators.7.html).
+- For static builds, add `-DBUILD_SHARED_LIBS=OFF`:
+  ```
+  cmake -B build -DBUILD_SHARED_LIBS=OFF
+  cmake --build build --config Release
+  ```
+
+- Building for Windows (x86, x64 and arm64) with MSVC or clang as compilers:
+    - Install Visual Studio 2022, e.g. via the [Community Edition](https://visualstudio.microsoft.com/vs/community/). In the installer, select at least the following options (this also automatically installs the required additional tools like CMake,...):
+    - Tab Workload: Desktop-development with C++
+    - Tab Components (select quickly via search): C++-_CMake_ Tools for Windows, _Git_ for Windows, C++-_Clang_ Compiler for Windows, MS-Build Support for LLVM-Toolset (clang)
+    - Please remember to always use a Developer Command Prompt / PowerShell for VS2022 for git, build, test
+    - For Windows on ARM (arm64, WoA), build with:
+      ```bash
+      cmake --preset arm64-windows-llvm-release -D GGML_OPENMP_FETCH=ON
+      cmake --build build-arm64-windows-llvm-release
+      ```
+      - Use `ARM64 Native Tools Command Prompt for VS 2022` if you are building on an ARM64 machine.
+      - `GGML_OPENMP_FETCH` downloads the official LLVM OpenMP runtime and requires Clang, 7-Zip and network access during configuration. CMake selects the runtime from the target architecture, so this also works when cross-compiling for WoA from x64. The extracted header, import library, DLL and OpenMP license are placed under `build/_deps`. The build copies `libomp.dll` and `LICENSE-LLVM-OpenMP` to the 
+
+#include "models.h"
+
+void llama_model_smollm3::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    hparams.n_no_rope_layer_step = 4;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        hparams.rope_pattern[il] = (il + 1) % hparams.n_no_rope_layer_step != 0;
+    }
+
+    switch (hparams.n_layer()) {
+        case 36: type = LLM_TYPE_3B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_smollm3::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+    // if output is NULL, init from the input tok embed
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+    }
+}
+
+std::unique_ptr<llm_graph_context> llama_model_smollm3::build_arch_graph(const llm_graph_params & params) const {
+    return std::make_unique<graph>(params);
+}
+
+llama_model_smollm3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+    GGML_ASSERT(n_embd_head == n_rot);
+
+    ggml_tensor * cur;
+    ggml_tensor * inpL;
+
+    inpL = build_inp_embd(model.tok_embd);
+
+    // inp_pos - contains the positions
+    ggml_tensor * inp_pos = build_inp_pos();
+
+    auto * inp_attn = build_attn_inp_kv();
+
+    const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_tensor * inpSA = inpL;
+
+        // norm
+        cur = build_norm(inpL,
+                model.layers[il].attn_norm, NULL,
+                LLM_NORM_RMS, il);
+        cb(cur, "attn_norm", il);
+
+        // self-attention
+        {
+            // compute Q and K and RoPE them
+            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                    n_embd_head, n_head, n_head_kv, il);
+
+            Qcur = build_rope(Qcur, inp_pos, il);
+            Kcur = build_rope(Kcur, inp_pos, il);
+            cb(Qcur, "Qcur", il);
+            cb(Kcur, "Kcur", il);
+            cb(Vcur, "Vcur", il);
+
+            cur = build_attn(inp_attn,
+                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                    Qcur, Kcur, Vcur, nullptr, nullptr,
+
+#include "models.h"
+
+// Limite: pre-norm transformer with value embeddings, exclusive self attention (XSA),
+// per-head output gates, learned residual scales and dense (MUDD) cross-layer connections.
+// ref: https://github.com/paradigma-inc/limite-violetto
+
+void llama_model_limite::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_ATTENTION_SCALE,             hparams.f_attention_scale);
+    ml.get_key(LLM_KV_ATTENTION_XSA_EPS,           hparams.f_xsa_eps, false);
+    ml.get_arr(LLM_KV_FINAL_LOGIT_SIGMOID_CAPPING, hparams.final_logit_sigmoid_capping, false);
+
+    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+    load_swa_pattern(ml, 4);
+    hparams.rope_pattern = hparams.is_swa_impl;
+
+    std::fill(hparams.mudd_tap_idx.begin(), hparams.mudd_tap_idx.end(), -1);
+    ml.get_key(LLM_KV_MUDD_TAP_COUNT, hparams.n_mudd_taps, false);
+    if (hparams.n_mudd_taps > 0) {
+        // reject metadata where n_layer * n_mudd_taps would index past mudd_tap_idx
+        if (hparams.n_mudd_taps > LLAMA_MAX_LAYERS || (uint64_t) hparams.n_layer() * hparams.n_mudd_taps > LLAMA_MAX_LAYERS) {
+            throw std::runtime_error(format(
+                "invalid limite mudd config: n_layer (%u) * n_mudd_taps (%u) exceeds LLAMA_MAX_LAYERS (%d)",
+                hparams.n_layer(), hparams.n_mudd_taps, LLAMA_MAX_LAYERS));
+        }
+        ml.get_key(LLM_KV_MUDD_FEED_FORWARD_LENGTH, hparams.n_mudd_ff);
+        ml.get_arr(LLM_KV_MUDD_TAP_INDICES,         hparams.mudd_tap_idx);
+    }
+
+    switch (hparams.n_layer()) {
+        case 48: type = LLM_TYPE_1B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_limite::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    tok_embd   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd,       n_vocab}, 0);
+    value_embd = create_tensor(tn(LLM_TENSOR_VALUE_EMBD, "weight"), {n_embd_v_gqa, n_vocab}, 0);
+
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    // if output is NULL, init from the input tok embed
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    const int64_t n_taps = hparams.n_mudd_taps;
+    const int64_t n_mudd = hparams.n_mudd_ff;
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+        layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), {n_embd, n_head},    TENSOR_NOT_REQUIRED);
+        layer.attn_ve_gate   = create_tensor(tn(LLM_TENSOR_ATTN_VE_GATE,   "weight", i), {n_embd, n_head_kv}, TENSOR_NOT_REQUIRED);
+        layer.attn_xsa_alpha = create_tensor(tn(LLM_TENSOR_ATTN_XSA_ALPHA, "weight", i), {n_head},            TENSOR_NOT_REQUIRED);
+
+        layer.attn_resid_scale = create_tensor(tn(LLM_TENSOR_ATTN_RESID_SCALE, "weight", i), {1}, 0);
+        layer.ffn_resid_scale  = create_tensor(tn(LLM_TENSOR_FFN_RESID_SCALE,  "weight", i), {1}, 0);
+
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), 
+
+#include "models.h"
+#include "llama-memory-recurrent.h"
+
+void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+    ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+
+    // Load linear attention (gated delta net) parameters
+    ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+    ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+    ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+    ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+    ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+    // Mark recurrent layers (linear attention layers). MTP layers are dense
+    // attention-only and must be flagged non-recurrent.
+    if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.is_recr_impl, hparams.n_layer_all, false)) {
+        uint32_t full_attn_interval = 4;
+        ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+        for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
+            hparams.is_recr_impl[i] = (i < hparams.n_layer()) && ((i + 1) % full_attn_interval != 0);
+        }
+    }
+
+    switch (hparams.n_layer()) {
+        case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_0_8B : LLM_TYPE_2B; break;
+        case 32: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_9B; break;
+        case 64: type = LLM_TYPE_27B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+    LLAMA_LOAD_LOCALS;
+
+    const auto nf = nextn_flags(ml);
+    const int trunk_flags = nf.trunk;
+    const int mtp_flags   = nf.mtp;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+
+    // optional projection of the embeddings output
+    cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
+    cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
+
+    // if output is NULL, init from the input tok embed
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+    }
+
+    auto load_block_trunk = [&](int il, int flags) {
+        auto & layer = layers[il];
+
+        // Calculate dimensions from hyperparameters
+        const int64_t head_k_dim = hparams.ssm_d_state;
+        const int64_t head_v_dim = hparams.ssm_d_state;
+        const int64_t n_k_heads  = hparams.ssm_n_group;
+        const int64_t n_v_heads  = hparams.ssm_dt_rank;
+        const int64_t key_dim    = head_k_dim * n_k_heads;
+        const int64_t value_dim  = head_v_dim * n_v_heads;
+        const int64_t conv_dim   = key_dim * 2 + value_dim;
+
+        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", il), { n_embd }, flags);
+        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), { n_embd }, flags);
+
+        if (!hparams.is_recr(il)) {
+            // Attention layers
+            create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+            layer.wo = create_tensor
+
+# Volumen 3: Rules Engine, Cloud y Microcontroladores ESP32
+
+Rules Engine B2B, Exactor CLI, Cloud Service Multi-Tenant con Standard Units (SU), Inferencia en ESP32-C6 de 2 USD.
+
+---
+
+## Arquitectura del Rules Engine y la Interfaz Exactor CLI
+
+El **Rules Engine de Exactor** constituye la capa de abstracción semántica que transforma expresiones booleanas minimizadas (producidas por `exactor-core`) en artefactos ejecutables, verificables y desplegables sobre tres sustratos heterogéneos: (i) el servicio cloud `exactor-cloud-service` (Axum + SQLx + SQLite), (ii) el motor embebido `exactor-core-embedded` (no_std, orientado a microcontroladores ESP32-C6), y (iii) la CLI `exactor-cli` que actúa como orquestador de desarrollo. Esta sección establece la arquitectura interna del motor, el pipeline de parsing PLA/JSON, la representación canónica de tablas de decisión y los contratos I/O de cada subcomando.
+
+### 1.1 Visión general del Rules Engine
+
+El Rules Engine no es un intérprete de reglas en el sentido clásico (tipo Drools o CLIPS). Es un **compilador de fórmulas booleanas a estructuras de decisión ejecutables**, donde cada regla es un término producto (AND de literales) y el conjunto de reglas es una suma (OR) de dichos términos. Formalmente, si $\mathcal{F}$ es la función booleana objetivo sobre $n$ variables:
+
+$$
+\mathcal{F}: \{0,1\}^n \rightarrow \{0,1\}, \quad \mathcal{F}(x_1,\dots,x_n) = \bigvee_{i=1}^{k} \bigwedge_{j \in L_i} \ell_{ij}
+$$
+
+donde $L_i \subseteq \{1,\dots,n\}$ es el conjunto de índices de literales del término $i$-ésimo, y $\ell_{ij} \in \{x_j, \overline{x_j}\}$. El Rules Engine toma esta representación SOP (Sum of Products) y la materializa en tres artefactos:
+
+1. **Tabla de decisión canónica** (`DecisionTable`) — estructura indexada por minterm para evaluación $O(1)$.
+2. **Grafo de reglas** (`RuleGraph`) — DAG que permite evaluación incremental y detección de subsumción.
+3. **Metadata JSON** — descriptor portable consumido por `exactor-cloud-service` y por el firmware ESP32-C6.
+
+```mermaid
+graph TB
+    subgraph "Entrada"
+        PLA[Archivo .pla<br/>Espresso format]
+        JSON[Metadata .json<br/>Exactor format]
+        CSV[Dataset .csv<br/>binarizado]
+    end
+
+    subgraph "exactor-cli"
+        PARSE[Parser PLA/JSON]
+        VALID[Validador semántico]
+        MIN[Invocación exactor-core]
+        COMP[Compilador a DecisionTable]
+        EMIT[Emisor de artefactos]
+    end
+
+    subgraph "Rules Engine (lib)"
+        DT[DecisionTable]
+        RG[RuleGraph]
+        LP[LogicParser]
+        EVAL[Evaluador]
+    end
+
+    subgraph "Salidas"
+        RUST[Rust source<br/>no_std]
+        BIN[Binario .bin<br/>ESP32-C6]
+        META[metadata.json]
+        REPORT[Reporte verificación]
+    end
+
+    PLA --> PARSE
+    JSON --> PARSE
+    CSV --> PARSE
+    PARSE --> VALID
+    VALID --> MIN
+    MIN --> COMP
+    COMP --> DT
+    COMP --> RG
+    DT --> LP
+    RG --> LP
+    LP --> EVAL
+    EVAL --> EMIT
+    EMIT --> RUST
+    EMIT --> BIN
+    EMIT --> META
+    EMIT --> REPORT
+```
+
+### 1.2 Pipeline de parsing PLA/JSON
+
+El pipeline de parsing reconoce dos formatos de entrada canónicos. El primero es el **formato PLA de Berkeley/Espresso**, estándar de facto en síntesis lógica:
+
+```
+.i 4
+.o 1
+.ilb a b c d
+.ob f
+.p 6
+-11- 1
+1--0 1
+0-01 1
+--11 1
+1-1- 1
+-0-0 1
+.e
+```
+
+El segundo es el **formato JSON de Exactor**, producido por `exactor-cloud-service` y consumido por el firmware:
+
+```json
+{
+  "name": "churn_rule_v3",
+  "variables": 8,
+  "minterms": [3, 
+
+#include "models.h"
+
+void llama_model_qwen2vl::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, true);
+}
+// fall through
+
+void llama_model_qwen2vl::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    output_b    = create_tensor(tn(LLM_TENSOR_OUTPUT,      "bias"),   {n_vocab}, TENSOR_NOT_REQUIRED);
+    // if output is NULL, init from the input tok embed
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        create_tensor_qkv(layer, i, n_embd, n_embd, n_embd_gqa, n_embd_gqa, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+    }
+}
+
+std::unique_ptr<llm_graph_context> llama_model_qwen2vl::build_arch_graph(const llm_graph_params & params) const {
+    return std::make_unique<graph>(params);
+}
+
+llama_model_qwen2vl::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+    GGML_ASSERT(n_embd_head == n_rot);
+
+    ggml_tensor * cur;
+    ggml_tensor * inpL;
+
+    inpL = build_inp_embd(model.tok_embd);
+
+    // inp_pos - contains the positions
+    ggml_tensor * inp_pos = build_inp_pos();
+
+    auto * inp_attn = build_attn_inp_kv();
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_tensor * inpSA = inpL;
+
+        // norm
+        cur = build_norm(inpL,
+                model.layers[il].attn_norm, NULL,
+                LLM_NORM_RMS, il);
+        cb(cur, "attn_norm", il);
+
+        // self-attention
+        {
+            // compute Q and K and RoPE them
+            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                    n_embd_head, n_head, n_head_kv, il);
+
+            Qcur = build_rope(Qcur, inp_pos, il);
+            Kcur = build_rope(Kcur, inp_pos, il);
+
+            cb(Qcur, "Qcur", il);
+            cb(Kcur, "Kcur", il);
+            cb(Vcur, "Vcur", il);
+
+            cur = build_attn(inp_attn,
+                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
+        }
+        if (il == n_layer - 1 && inp_out_ids) {
+            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        }
+        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        cb(ffn_inp, "ffn_inp", il);
+
+      
+
+# `insightlogic-app` — Plataforma de Análisis Lógico-Simbólico de Datasets
+
+> **Versión auditada:** `1.0.0` según `insightlogic-app/package.json:4` (comprobado el 2026-12-12).
+
+!!! abstract "Ficha Técnica del Proyecto"
+    | Atributo | Valor |
+    | :--- | :--- |
+    | **Nombre** | `insightlogic-app` |
+    | **Categoría Taxonómica** | `exactor` |
+    | **Ruta en Docs** | `exactor/insightlogic-app.md` |
+    | **Tipo** | Aplicación Full-Stack (Backend Python + Frontend React/TS) |
+    | **Backend** | FastAPI / Flask (inferido por decoradores `@app.get` / `@app.post`) |
+    | **Frontend** | React 19 + TypeScript 5.7 + Vite 6 + TailwindCSS 4 |
+    | **Persistencia** | Filesystem-based (`uploads/` + `results/`) |
+    | **Integración Crítica** | Exactor Core (Minimización Booleana) vía `EXACTOR_CORE_TOKEN` |
+    | **Estado** | Madurez funcional media-alta (26 análisis persistidos) |
+
+---
+
+## 1. Visión General y Propósito Nuclear
+
+`insightlogic-app` es una **plataforma de análisis lógico-simbólico de datasets tabulares** cuyo objetivo es extraer **reglas booleanas interpretables** a partir de datos crudos en formato CSV. A diferencia de los modelos de Machine Learning de caja negra, esta aplicación produce artefactos **auditables y reproducibles**: reglas explícitas, segmentos etiquetados y reportes PDF trazables.
+
+El flujo canónico parte de un dataset (por ejemplo, `pima_diabetes.csv`), infiere su esquema de columnas, permite al usuario construir **preguntas lógicas** (`LogicalQuestion`), **patrones de reglas** (`PatternRule`) y **zonas muertas** (`DeadZone`) sobre las variables, y ejecuta un motor de análisis (`run_analysis`) que clasifica cada fila (`classify_row`) y exporta las reglas resultantes.
+
+!!! tip "Filosofía Glass Box AI"
+    El valor diferencial de `insightlogic-app` radica en su **transparencia algorítmica**: cada decisión sobre una fila del dataset puede rastrearse hasta una regla booleana explícita. Esto lo convierte en la **capa de aplicación/UX sobre Exactor Core** dentro del ecosistema Rush.
+
+### 1.1 Problema que Resuelve
+
+| Dimensión | Modelo Caja-Negra Tradicional | `insightlogic-app` |
+| :--- | :--- | :--- |
+| **Interpretabilidad** | Baja (pesos opacos) | Alta (reglas booleanas legibles) |
+| **Auditabilidad** | Difícil | Total (JSON + PDF reproducibles) |
+| **Trazabilidad por fila** | No | Sí (`classify_row`) |
+| **Exportación de lógica** | No aplica | Código generado + segmentos CSV |
+| **Dependencia de hardware** | GPU/TPU | CPU puro (software) |
+
+---
+
+## 2. Arquitectura de Capas
+
+El proyecto es un **monorepo de dos capas** con separación limpia de responsabilidades:
+
+```mermaid
+flowchart TB
+    subgraph Frontend["🖥️ Frontend (React 19 + TS 5.7 + Vite 6)"]
+        UI[Constructor de Reglas]
+        Types["src/types.ts<br/>StepId · LogicalQuestion<br/>PatternRule · DeadZone<br/>AnalysisProject · ColumnSchema"]
+        UI --- Types
+    end
+
+    subgraph Backend["⚙️ Backend (Python · FastAPI/Flask)"]
+        HTTP["main.py<br/>Capa HTTP · Pydantic Models"]
+        DL["data_loader.py<br/>load_dataset · get_column_schema · clean_nans"]
+        AE["analysis_engine.py<br/>preprocess_dataframe · run_analysis"]
+        EX["exporter.py<br/>InsightLogicClassifier · PDFReport<br/>classify_row · generate_pdf_report"]
+        RF["rule_formatter.py<br/>parse_smle_formula_to_segments<br/>translate_z_variables"]
+        HTTP --> DL
+        HTTP --> AE
+        HTTP --> EX
+        HTTP --> RF
+    end
+
+    subgraph Storage["💾 Persistencia F
+
+#include "exactor-exdr.h"
+#include <cstring>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  include <unistd.h>
+#endif
+
+namespace exactor {
+
+static inline int parity64(uint64_t v) {
+    v ^= v >> 32; v ^= v >> 16; v ^= v >> 8; v ^= v >> 4;
+    return (int)((0x6996u >> (v & 0xFu)) & 1u);
+}
+
+static inline uint32_t rd32(const uint8_t * p) {
+    uint32_t v; std::memcpy(&v, p, 4); return v;
+}
+
+// EXDR header: "<4sIIII" = 20 bytes (magic, version, n_bits, max_xor, reserved)
+static const size_t HDR_SIZE = 20;
+
+static inline bool is_catch_all(const ExactorRule & r) {
+    return r.pos_lo == 0 && r.pos_hi == 0 && r.neg_lo == 0 && r.neg_hi == 0 && r.n_xor == 0;
+}
+
+bool ExdrTable::parse(const uint8_t * data, size_t len) {
+    if (len < HDR_SIZE || std::memcmp(data, "EXDR", 4) != 0) return false;
+    if (rd32(data + 4) != 1) return false;
+    n_bits  = (int) rd32(data + 8);
+    // max_xor at +12, reserved at +16..19
+    size_t off = HDR_SIZE;
+    while (off + sizeof(ExactorRule) <= len) {
+        ExactorRule r;
+        std::memcpy(&r, data + off, sizeof(r));
+        off += sizeof(r);
+        uint32_t xo = (uint32_t) xors.size();
+        for (int i = 0; i < r.n_xor; ++i) {
+            if (off + sizeof(ExactorXor) > len) return false;
+            ExactorXor x;
+            std::memcpy(&x, data + off, sizeof(x));
+            off += sizeof(x);
+            xors.push_back(x);
+        }
+        if (is_catch_all(r)) {
+            if ((size_t) r.expert_idx >= catch_w.size()) {
+                catch_w.resize((size_t) r.expert_idx + 1, -INFINITY);
+            }
+            catch_w[r.expert_idx] = r.weight + PRIOR_MARGIN;
+        }
+        xor_offsets.push_back(xo);
+        rules.push_back(r);
+    }
+    xor_offsets.push_back((uint32_t) xors.size());
+    return !rules.empty();
+}
+
+static inline bool eval_rule(const ExdrTable & t, size_t idx,
+                             uint64_t z_lo, uint64_t z_hi) {
+    const ExactorRule & r = t.rules[idx];
+    if (((z_lo & r.pos_lo) != r.pos_lo) || ((~z_lo & r.neg_lo) != r.neg_lo) ||
+        ((z_hi & r.pos_hi) != r.pos_hi) || ((~z_hi & r.neg_hi) != r.neg_hi)) {
+        return false;
+    }
+    uint32_t base = t.xor_offsets[idx];
+    for (int i = 0; i < r.n_xor; ++i) {
+        const ExactorXor & x = t.xors[base + i];
+        int p = parity64(z_lo & x.mask_lo) ^ parity64(z_hi & x.mask_hi);
+        if (p != (x.parity & 1)) return false;
+    }
+    return true;
+}
+
+void route_scores(const ExdrTable & t,
+                  const float * hidden, int n_embd,
+                  const int32_t * dims, const float * thresholds,
+                  int n_experts, float * scores) {
+    uint64_t z_lo = 0, z_hi = 0;
+    int n = t.n_bits < 128 ? t.n_bits : 128;
+    for (int b = 0; b < n; ++b) {
+        const int d = dims[b];
+        if (d >= 0 && d < n_embd && hidden[d] >= thresholds[b]) {
+            if (b < 64) z_lo |= (1ULL << b);
+            else         z_hi |= (1ULL << (b - 64));
+        }
+    }
+    for (int e = 0; e < n_experts; ++e) scores[e] = -INFINITY;
+    for (size_t i = 0; i < t.rules.size(); ++i) {
+        if (eval_rule(t, i, z_lo, z_hi)) {
+            const ExactorRule & r = t.rules[i];
+            if (r.expert_idx < (uint16_t) n_experts && r.weight > sco
+
+# exactor-core-v128-GPU — Fork acelerado del núcleo (wgpu + CUDA + motor denso)
+
+> **Versión auditada:** el crate se declara a sí mismo **`exactor-core-v128-netlist` 0.3.0** según `exactor-core-v128-GPU/Cargo.toml:2-3` — **no** lleva nombre propio (comprobado el 2026-12-12). Ver *Duplicación*.
+
+!!! abstract "Ficha Técnica del Módulo"
+    **Identificador de repositorio:** `exactor-core-v128-GPU`
+    **Pilar en la vitrina:** `engine`
+    **Estado:** infraestructura GPU construida y medida parcialmente; el núcleo seguible a CPU sigue siendo `exactor-core-v128`.
+
+## Identidad
+
+| Campo | Valor | Verificado en |
+|---|---|---|
+| Package name | **`exactor-core-v128-netlist`** | `exactor-core-v128-GPU/Cargo.toml:2` |
+| Versión | 0.3.0, edición 2021, MIT | `exactor-core-v128-GPU/Cargo.toml:3-6` |
+| Lib | `exactor_core_v128_netlist` | `exactor-core-v128-GPU/Cargo.toml:17-18` |
+| Workspace | `[workspace]` propio: «not a member of the parent rush workspace» | `exactor-core-v128-GPU/Cargo.toml:12-13` |
+| Perfil release | `opt-level=3`, `lto=true`, `codegen-units=1`, `panic=abort` | `exactor-core-v128-GPU/Cargo.toml:20-24` |
+| Stack GPU | `wgpu` 0.20 + `pollster` + `bytemuck`; `cudarc` 0.19 (`cuda-12080`) | `exactor-core-v128-GPU/Cargo.toml:54-65` |
+| Features | `gpu`, `gpu-native`, `cuda`, `parallel` | `exactor-core-v128-GPU/README.md:131-133` |
+| Historial | **135 commits**, 2025-11-21 → 2026-12-02 (`6046053`) | `git -C exactor-core-v128-GPU log` |
+| Tests | **171** atributos `#[test]` | `grep -r "#\[test\]" src tests` |
+
+## Qué hace
+
+Es la línea de investigación de **escala** del motor de minimización booleana exacta: toma el
+núcleo del monorepo y le añade tres caminos de ejecución —`wgpu` (portable), `cuda` (NVIDIA vía
+`cudarc` + PTX) y un **motor denso de tablas de verdad** (`cell_simp`)— junto a una capa
+experimental tipo MapReduce (`dsimple`) y un modo `no_std` compilado para
+`riscv32imc-unknown-none-elf` (ESP32-C6).
+
+La honestidad del README es su mejor activo y hay que citarla tal como está:
+
+- La paralelización rinde **poco**: «measured speedup is modest (~3–9 %) because the merge pipeline
+  is largely sequential» (`exactor-core-v128-GPU/README.md:76`).
+- La ruta gxOR sobre GPU es **~1,0×** —sin ganancia— y sigue siendo CPU/fallback; lo que sí acelera
+  es el motor denso (`exactor-core-v128-GPU/README.md:160`).
+- El `dsimple` está marcado como experimental y «output quality is not yet proven»
+  (`exactor-core-v128-GPU/README.md:161`).
+
+## Tamaño real
+
+| Componente | Líneas | Detalle |
+|---|---|---|
+| Rust total | **31.588** | frente a 20.679 de `exactor-core-v128-netlist` |
+| `src/gpu/` | ~115 KB de código | `cell_simp.rs` 52.028 B, `backend.rs` 38.900 B, `cuda_impl.rs` 13.628 B, `hamming.wgsl`, `kernels/cell_simp.cu` |
+| `src/cluster/` | 4 archivos | `gas.rs`, `merge.rs`, `probe.rs`, `mod.rs` (sólo existen aquí) |
+| `src/dsimple/` | 3 archivos | port MapReduce/streaming |
+| Bins | `bin/exactor_dispatch.rs`, `bin/exactor_worker.rs` | también exclusivos de este fork |
+
+## 🟢 MEDIDO (artefactos versionados)
+
+| Cifra | Valor | Fuente |
+|---|---|---|
+| Escala CPU n=128 | 1.000 mintérminos → **8.019 ms**; 8.000 → 45.733 ms; 16.000 → **88.801 ms** | `exactor-core-v128-GPU/benchmark_results.txt` |
+| Escala ESOP con verificación | n=64/m=4096 → 20.922 ms … n=128/m=16384 → **555.305 ms**, `verified=yes` | `exactor-core-v128-GPU/esop_scale.log` |
+| Cluster | `cluster=off` en las cuatro corridas del log | `exactor-core-v128-GPU/esop_scale.log:2-5` |
+| M
+
+#include "models.h"
+
+void llama_model_maple::load_arch_hparams(llama_model_loader & ml) {
+    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+
+    ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
+    hparams.rope_pattern = hparams.is_swa_impl;
+
+    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+    hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+    ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+
+    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_clamp_exp, hparams.n_layer_all);
+
+    switch (hparams.n_layer()) {
+        case 24: type = LLM_TYPE_20B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_maple::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    const int64_t n_ff_exp = hparams.n_ff_exp();
+    const int64_t head_dim = hparams.n_embd_head_k();
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+    if (n_expert == 0) {
+        throw std::runtime_error("n_expert must be > 0 for Maple");
+    }
+    if (n_expert_used == 0) {
+        throw std::runtime_error("n_expert_used must be > 0 for Maple");
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        create_tensor_qkv(layer, i, n_embd, n_head * head_dim, n_head_kv * head_dim, n_head_kv * head_dim, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * head_dim, n_embd}, 0);
+
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {head_dim}, 0);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {head_dim}, 0);
+        layer.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM,    "weight", i), {n_embd}, 0);
+
+        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_embd, n_expert}, 0);
+        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+    }
+}
+
+std::unique_ptr<llm_graph_context> llama_model_maple::build_arch_graph(const llm_graph_params & params) const {
+    return std::make_unique<graph>(params);
+}
+
+llama_model_maple::graph::graph(const llm_graph_params & params) :
+    llm_graph_context(params) {
+    const int64_t n_embd_head = hparams.n_embd_head_k();
+
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_v());
+
+    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+    ggml_tensor * inp_pos = build_inp_pos();
+    auto * inp_attn = build_attn_inp_kv_iswa();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_tensor * inpSA = inpL;
+
+        ggml_tensor * cur = build_norm(inpL, 
+
+#include "llama-hparams.h"
+#include "models.h"
+
+#include "llama-kv-cache-dsv4.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
+    if (hparams.n_layer_nextn > 0) {
+        const uint32_t n_layer_main = hparams.n_layer_all - hparams.n_layer_nextn;
+        const std::string mtp_probe = "blk." + std::to_string(n_layer_main) + ".nextn.eh_proj.weight";
+        if (ml.get_weight(mtp_probe.c_str()) == nullptr) {
+            hparams.n_layer_nextn = 0;
+        }
+    }
+
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,       hparams.n_lora_q);
+    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm);
+    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP,     hparams.swiglu_clamp_exp,   hparams.n_layer_all);
+    if (!ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP,   hparams.swiglu_clamp_shexp, hparams.n_layer_all, 0)) {
+        hparams.swiglu_clamp_shexp = hparams.swiglu_clamp_exp;
+    }
+
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+
+    ml.get_key(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,         hparams.dsv4_o_group_count);
+    ml.get_key(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,           hparams.dsv4_o_lora_rank);
+    ml.get_key(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,    hparams.dsv4_compress_rope_base);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,               hparams.dsv4_hc_mult);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
+    ml.get_key(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
+
+    hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;
+
+    uint32_t n_compress_ratios = 0;
+    ml.get_arr_n(LLM_KV_ATTENTION_COMPRESS_RATIOS, n_compress_ratios);
+    if (n_compress_ratios < hparams.n_layer_all) {
+        throw std::runtime_error("DeepSeek-V4 compress_ratios is shorter than block_count");
+    }
+    GGML_ASSERT(n_compress_ratios <= LLAMA_MAX_LAYERS);
+    ml.get_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios);
+
+    ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
+    if (hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+        throw std::runtime_error("DeepSeek-V4 loader currently expects sqrtsoftplus MoE scoring");
+    }
+    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    hparams.set_swa_pattern(0);
+    // tokens of an image span attend bidirectionally to the whole span, the window only applies to older tokens
+    // ref: get_window_topk_idxs_visible in the reference impl
+    hparams.non_causal_type = LLAMA_NON_CAUSAL_TYPE_SWA_FULL;
+    for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+        hparams.is_swa_impl[il] = true;
+    }
+
+    switch (hparams.n_layer()) {
+        case 43: type = LLM_TYPE_UNKNO
+
+#include "models.h"
+
+void llama_model_llama::load_arch_hparams(llama_model_loader & ml) {
+    uint32_t n_vocab = 0;
+    ml.get_key(LLM_KV_VOCAB_SIZE, n_vocab, false) || ml.get_arr_n(LLM_KV_TOKENIZER_LIST, n_vocab, false);
+
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+    if (hparams.n_expert == 8) {
+        switch (hparams.n_layer()) {
+            case 32: type = LLM_TYPE_8x7B; break;
+            case 56: type = LLM_TYPE_8x22B; break;
+            default: type = LLM_TYPE_UNKNOWN;
+        }
+    } else {
+        switch (hparams.n_layer()) {
+            case 16: type = LLM_TYPE_1B; break; // Llama 3.2 1B
+            case 22: type = LLM_TYPE_1B; break;
+            case 26: type = LLM_TYPE_3B; break;
+            case 28: type = LLM_TYPE_3B; break; // Llama 3.2 3B
+            case 30: type = LLM_TYPE_256M; break; // smoldocling 256M
+            // granite uses a vocab with len 49152
+            case 32: type = n_vocab == 49152 ? LLM_TYPE_3B : (n_vocab < 40000 ? LLM_TYPE_7B : LLM_TYPE_8B); break;
+            case 36: type = LLM_TYPE_8B; break; // granite
+            case 40: type = LLM_TYPE_13B; break;
+            case 48: type = LLM_TYPE_34B; break;
+            case 60: type = LLM_TYPE_30B; break;
+            case 80: type = hparams.n_head() == hparams.n_head_kv() ? LLM_TYPE_65B : LLM_TYPE_70B; break;
+            default: type = LLM_TYPE_UNKNOWN;
+        }
+    }
+}
+
+void llama_model_llama::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+    // if output is NULL, init from the input tok embed
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+        // optional bias tensors
+        layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
+
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+
+        if (hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
+            layer.rope_long  = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_LONG,  "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+            layer.rope_short = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_SHORT, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+        }
+        else {
+            layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+        }
+
+        if (n_expert == 0) {
+            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
+            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP
+
+# `exactor-web-new` — Firmware Embebido del Motor Exactor sobre ESP32-C6
+
+!!! abstract "Resumen Ejecutivo"
+    `exactor-web-new` es el **firmware embebido de despliegue del motor Exactor** sobre microcontroladores **ESP32-C6** (RISC-V `riscv32imac`). Actúa como puente físico entre la **minimización booleana simbólica** del núcleo Rust del ecosistema Rush (`exactor-core`) y el hardware de las **LPUs** (Logic Processing Units). Resuelve dos problemas nucleares: (a) portar el algoritmo de simplificación booleana a un entorno `no_std`/bare-metal con recursos restringidos, y (b) habilitar el **arranque autónomo del dispositivo** mediante aprovisionamiento WiFi con persistencia de credenciales en NVS.
+
+| Atributo | Valor |
+|---|---|
+| **Categoría taxonómica** | `exactor` |
+| **Ruta en docs** | `exactor/web-new.md` |
+| **Lenguaje** | Rust `edition = "2024"`, `rust-version = "1.88"` |
+| **Target** | `riscv32imac-esp-espidf` (ESP32-C6) |
+| **Runtime async** | `embassy-executor` + `esp-hal-embassy` |
+| **Versión** | `0.1.0` |
+| **Tipo de artefacto** | `lib` + `bin` (firmware) |
+| **Estado de madurez** | Prototipo avanzado (build reproducible, sin tests visibles) |
+
+---
+
+## 1. Propósito Nuclear y Contexto en el Ecosistema Rush
+
+`exactor-web-new` no es una aplicación web en el sentido tradicional: el sufijo `-web` refiere a su capacidad de **exponer un servidor HTTP embebido** (`picoserve`) sobre el stack de red `embassy-net`/`smoltcp`, sirviendo como interfaz de aprovisionamiento y control del nodo LPU. Es, en esencia, un **nodo de borde** que ejecuta el motor simbólico de Exactor directamente sobre silicio.
+
+### 1.1 Problema que resuelve
+
+1. **Portabilidad del motor simbólico a bare-metal**: el core `exactor-core` (Rust, `std`) se compila con la feature `embedded` y `default-features = false`, permitiendo su ejecución en un MCU sin sistema operativo completo.
+2. **Arranque autónomo sin reflasheo**: un ESP32-C6 recién desplegado no conoce credenciales WiFi. El firmware levanta un **AP cautivo** con servidor DHCP propio, captura credenciales vía HTTP, las valida y las persiste en la partición NVS. En arranques posteriores, se conecta directamente a la red configurada.
+3. **Puente simbólico ↔ físico**: transforma `BooleanFunction` (representación simbólica) en `EmbeddedTerm` serializables, listos para transmisión hacia la LPU o hacia el backend Rush.
+
+### 1.2 Posición en el monorepo Rush
+
+```mermaid
+flowchart TB
+    subgraph RUSH["Ecosistema Rush (Monorepo)"]
+        direction TB
+        EXC["exactor-core<br/>(Minimización Booleana · Rust std)"]
+        SMLE["SMLE<br/>(Symbolic Meta-Logic Engine)"]
+        TEL["Telepathy<br/>(Bus de Mensajería)"]
+        LPU["LPU Hardware<br/>(Logic Processing Unit)"]
+    end
+
+    subgraph FW["exactor-web-new (ESP32-C6 · no_std)"]
+        direction TB
+        WRAP["embedded_wrapper.rs<br/>simplify_embedded / term_to_string"]
+        NVS["nvs_storage.rs<br/>NvsStorage · WifiCredentials"]
+        WIFI["wifi_provisioning.rs<br/>parse_wifi_credentials"]
+        DHCP["dhcp_server.rs<br/>AP Cautivo"]
+        MAIN["bin/main.rs<br/>Orquestador de arranque"]
+    end
+
+    EXC -- "feature = embedded<br/>default-features = false" --> WRAP
+    WRAP -- "EmbeddedTerm serializado" --> LPU
+    WRAP -- "SimplificationSummary" --> TEL
+    MAIN --> NVS
+    MAIN --> WIFI
+    WIFI --> DHCP
+    NVS -. "persistencia NVS" .-> WIFI
+    SMLE -. "contratos simbólicos" .-> EXC
+```
+
+!!! info "Frontera de integración"
+    Este crate **no expone e
+
+#include "models.h"
+
+void llama_model_hy_v3::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+
+    // HY V3 uses a sigmoid router with expert selection bias by default
+    if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+        hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+    }
+
+    switch (hparams.n_layer()) {
+        case 48: type = LLM_TYPE_30B_A3B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_hy_v3::load_arch_tensors(llama_model_loader & ml) {
+    LLAMA_LOAD_LOCALS;
+
+    const auto nf = nextn_flags(ml);
+    const int trunk_flags = nf.trunk;
+    const int mtp_flags   = nf.mtp;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    auto load_block = [&](int i, int flags) {
+        auto & layer = layers[i];
+        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / (n_expert_used > 0 ? n_expert_used : 1);
+        const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff_exp;
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, flags);
+
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, flags);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, flags);
+
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, flags);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, flags);
+
+        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, flags);
+
+        // dense FFN (leading dense blocks, first_k_dense_replace)
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, TENSOR_NOT_REQUIRED);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, TENSOR_NOT_REQUIRED);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, TENSOR_NOT_REQUIRED);
+
+        // MoE routed experts (sigmoid router + expert selection bias)
+        layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+        layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,           i), {n_expert}, TENSOR_NOT_REQUIRED);
+        layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), {n_ff_exp, n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+        create_tensor_gate_up_exps(layer, i, n_embd, n_ff
+
+#include "models.h"
+#include "llama-impl.h"
+
+#include "llama-kv-cache-dsv4.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+
+// ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
+// LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
+
+static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
+
+static bool dsv41_env_on(const char * name) {
+    const char * v = getenv(name);
+    return !v || atoi(v) != 0;
+}
+
+void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
+    llama_model_deepseek4::load_arch_hparams(ml);
+
+    hparams.n_embd_out_impl = hparams.n_embd; // no hc_head
+    if (hparams.indexer_top_k == 0) {
+        throw std::runtime_error("DeepSeek-V4.1 indexer top_k must be > 0");
+    }
+
+    // each compressed layer reads the KV / top-k of the latest source layer at or before it
+    std::vector<uint32_t> kv_src;
+    std::vector<uint32_t> idx_src;
+    ml.get_arr(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,      kv_src);
+    ml.get_arr(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS, idx_src);
+
+    const uint32_t n_layer = hparams.n_layer();
+    const auto out_of_range = [&](const std::vector<uint32_t> & v) {
+        return std::any_of(v.begin(), v.end(), [&](uint32_t il) { return il >= n_layer; });
+    };
+    if (out_of_range(kv_src) || out_of_range(idx_src)) {
+        throw std::runtime_error("DeepSeek-V4.1 kv/index source layer out of range");
+    }
+    hparams.dsv41_kv_src.fill(-1);
+    hparams.dsv41_topk_src.fill(-1);
+    int32_t last_kv  = -1;
+    int32_t last_idx = -1;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const uint32_t ratio = hparams.dsv4_compress_ratios[il];
+        const bool is_kv  = std::find(kv_src.begin(),  kv_src.end(),  il) != kv_src.end();
+        const bool is_idx = std::find(idx_src.begin(), idx_src.end(), il) != idx_src.end();
+        if ((is_kv || is_idx) && ratio == 0) {
+            throw std::runtime_error(format("DeepSeek-V4.1 source layer %u has compress ratio 0", il));
+        }
+        last_kv  = is_kv  ? (int32_t) il : last_kv;
+        last_idx = is_idx ? (int32_t) il : last_idx;
+        if (ratio == 0) {
+            continue;
+        }
+        if (ratio > 2 || last_kv < 0 || last_idx < last_kv ||
+                hparams.dsv4_compress_ratios[last_kv] != ratio || hparams.dsv4_compress_ratios[last_idx] != ratio) {
+            throw std::runtime_error(format("DeepSeek-V4.1 layer %u: ratio %u without a matching kv/index source", il, ratio));
+        }
+        hparams.dsv41_kv_src[il]   = last_kv;
+        hparams.dsv41_topk_src[il] = last_idx;
+    }
+
+    ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, hparams.dsv41_cand_src, false);
+    if (hparams.dsv41_cand_src >= 0) {
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.dsv41_cand_topk_blocks);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.dsv41_cand_block_size);
+        const int32_t cs = hparams.dsv41_cand_src;
+        if ((uint32_t) cs >= n_layer || hparams.dsv41_topk_src[cs] != cs || hparams.dsv41_cand_block_size == 0 ||
+                hparams.dsv41_cand_topk_blocks == 0) {
+            throw std::runtime_error("DeepSeek-V4.1 invalid candidate selection (source must be an index source, block size and top-k blocks > 0)");
+        }
+        for (uint32_t il = cs + 1; il < n_layer; ++il) {
+            if (hparams.dsv41_topk_src[il] == (int32_t) il && hparams.dsv4_compr
+
+#include "models.h"
+
+void llama_model_rwkv6::load_arch_hparams(llama_model_loader & ml) {
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,     hparams.f_norm_eps, false);
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps, false);
+    ml.get_key(LLM_KV_WKV_HEAD_SIZE,               hparams.wkv_head_size);
+    ml.get_key(LLM_KV_TIME_MIX_EXTRA_DIM,          hparams.time_mix_extra_dim);
+    ml.get_key(LLM_KV_TIME_DECAY_EXTRA_DIM,        hparams.time_decay_extra_dim);
+    ml.get_key(LLM_KV_RESCALE_EVERY_N_LAYERS,      hparams.rescale_every_n_layers, false);
+    ml.get_key(LLM_KV_TOKEN_SHIFT_COUNT,           hparams.token_shift_count, false);
+
+    switch (hparams.n_layer()) {
+        case 24: type = LLM_TYPE_1_6B; break;
+        case 32:
+            switch (hparams.n_embd) {
+                case 2560: type = LLM_TYPE_3B; break;
+                case 4096: type = LLM_TYPE_7B; break;
+                default: type = LLM_TYPE_UNKNOWN;
+            } break;
+        case 61: type = LLM_TYPE_14B; break;
+        case 64: type = LLM_TYPE_32B; break;
+        default: type = LLM_TYPE_UNKNOWN;
+    }
+}
+
+void llama_model_rwkv6::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // Block 0, LN0
+    tok_norm   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
+    tok_norm_b = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "bias",   0), {n_embd}, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output_norm_b = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "bias"), {n_embd}, 0);
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, 0);
+
+    const int time_mix_extra_dim = hparams.time_mix_extra_dim;
+    const int time_decay_extra_dim = hparams.time_decay_extra_dim;
+    const int head_size = hparams.wkv_head_size;
+    const int attn_hidden_size = n_embd;
+    const int ffn_size = hparams.n_ff_arr[0];
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+        layer.attn_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "bias", i),   {n_embd}, 0);
+
+        layer.attn_norm_2   = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "weight", i), {n_embd}, 0);
+        layer.attn_norm_2_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "bias", i),   {n_embd}, 0);
+
+        layer.time_mix_w1 = create_tensor(tn(LLM_TENSOR_TIME_MIX_W1, "weight", i), {n_embd, time_mix_extra_dim * 5}, 0);
+        layer.time_mix_w2 = create_tensor(tn(LLM_TENSOR_TIME_MIX_W2, "weight", i), {time_mix_extra_dim, n_embd, 5}, 0);
+
+        layer.time_mix_lerp_x = create_tensor(tn(LLM_TENSOR_TIME_MIX_LERP_X, "weight", i), {n_embd, 1, 1}, 0);
+        layer.time_mix_lerp_w = create_tensor(tn(LLM_TENSOR_TIME_MIX_LERP_W, "weight", i), {n_embd, 1, 1}, TENSOR_NOT_REQUIRED);
+        layer.time_mix_lerp_k = create_tensor(tn(LLM_TENSOR_TIME_MIX_LERP_K, "weight", i), {n_embd, 1, 1}, TENSOR_NOT_REQUIRED);
+        layer.time_mix_lerp_v = create_tensor(tn(LLM_TENSOR_TIME_MIX_LERP_V, "weight", i), {n_embd, 1, 1}, TENSOR_NOT_REQUIRED);
+        layer.time_mix_lerp_r = create_tensor(tn(LLM_TENSOR_TIME_MIX_LERP_R, "weight", i), {n_embd, 1, 1}, TENSOR_NOT_REQUIRED);
+        layer.time_mix_lerp_g = create_tensor(tn(LLM_TENSOR_TIME_MIX_LERP_G, "weight", i), {n_embd, 1, 1}, TENSOR_NOT_REQUIRED);
+  

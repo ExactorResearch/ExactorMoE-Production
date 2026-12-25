@@ -1,0 +1,1987 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+old mode 100644
+new mode 100755
+index ba35af021f..ad25719440
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -4,10 +4,12 @@
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+ #include "llama-model.h"
++#include "models/exactor-exdr.h"
+ 
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -285,6 +287,96 @@ struct moe_cache_lru {
+         clock[il] += n_tokens;
+         return true;
+     }
++
++    // Choose a cold victim slot that is NEVER owned by `cur_il` (currently running on GPU and
++    // whose host slot_map is being DMA'd) and NEVER already reserved for `next_il` in this prefetch.
++    int32_t victim_for_prefetch(int32_t cur_il, int32_t next_il,
++                                uint64_t prot_lo, uint64_t prot_hi) const {
++        auto is_protected = [&](int32_t key) -> bool {
++            if (key < 0) {
++                return false;
++            }
++            const int32_t kl = key_layer(key);
++            if (kl == cur_il) {
++                return true;
++            }
++            if (kl == next_il) {
++                const int32_t e = key_expert(key);
++                if (e >= 0 && e < 64) {
++                    return ((prot_lo >> e) & 1ULL) != 0;
++                }
++                if (e >= 64 && e < 128) {
++                    return ((prot_hi >> (e - 64)) & 1ULL) != 0;
++                }
++            }
++            return false;
++        };
++
++        int32_t res = -1;
++        double res_score = -1.0;
++        for (int c = 0; c < n_class; ++c) {
++            int32_t s = -1;
++            for (int32_t cur = head[c]; cur >= 0; cur = next[cur]) {
++                if (!is_protected(key_of[cur])) {
++                    s = cur;
++                    break;
++                }
++            }
++            if (s < 0) {
++                continue;
++            }
++            const int32_t key = key_of[s];
++            if (key < 0) {
++                return s; // unused slot
++            }
++            const int64_t age   = clock[key_layer(key)] - last_use[key];
++            const double  score = std::ldexp((double) age, -c);
++            if (score > res_score) {
++                res       = s;
++                res_score = score;
++            }
++        }
++        return res;
++    }
++
++    // Reserve a VRAM slot for predicted expert `e` of `next_il`.
++    // Returns slot index (< n_slots) or -1 if already resident or no safe victim exists.
++    int32_t insert_prefetch(int32_t cur_il, int32_t next_il, int32_t e,
++                            uint64_t & prot_lo, uint64_t & prot_hi) {
++        if (next_il < 0 || next_il >= (int32_t) slot_map.size() || slot_map[next_il] == nullptr) {
++            return -1;
++        }
++        if (e < 0 || e >= n_expert) {
++            return -1;
++        }
++        if (slot_map[next_il][e] < n_slots) {
++            return -1;
++        }
++        const int32_t s = victim_for_prefetch(cur_il, next_il, prot_lo, prot_hi);
++        if (s < 0) {
++            return -1;
++        }
++        if (key_of[s] >= 0) {
++            slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
++        } else {
++            n_filled++;
++        }
++        const int32_t key = make_key(next_il, e);
++        key_of[s]            = key;
++        slot_map[next_il][e] = s;
++        if (last_use[key] >= 0) {
++            crf[key] = decayed_crf(next_il, key);
++        }
++        last_use[key] = clock[next_il];
++        const int c = crf[key] >= 1.0f ? class_of(key) : 0;
++        move(s, c);
++        if (e < 64) {
++            prot_lo |= (1ULL << e);
++        } else if (e < 128) {
++            prot_hi |= (1ULL << (e - 64));
++        }
++        return s;
++    }
+ };
+ 
+ // gate, up, down or gate_up, down
+@@ -330,6 +422,11 @@ struct llama_moe_cache::impl {
+         ggml_context_ptr ctx;
+         ggml_backend_buffer_ptr buf;
+         size_t buf_size = 0;
++
++        // Exactor dedicated async copy stream (RAM -> VRAM prefetch)
++        ggml_backend_t       copy_backend      = nullptr;
++        ggml_backend_event_t prefetch_event    = nullptr;
++        bool                 prefetch_inflight = false;
+     };
+ 
+     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
+@@ -351,6 +448,9 @@ struct llama_moe_cache::impl {
+         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
+         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
+         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
++        uint64_t pending_prefetch_lo = 0;   // experts prefetched into VRAM for this layer
++        uint64_t pending_prefetch_hi = 0;
++        std::vector<int32_t> last_ids;      // selected experts from this layer for L+1 EXLT
+     };
+ 
+     struct binding {
+@@ -370,10 +470,25 @@ struct llama_moe_cache::impl {
+ 
+     int32_t n_expert_used;
+ 
++    struct exactor_vram_stats {
++        size_t issued     = 0;
++        size_t hits       = 0;
++        size_t wasted     = 0;
++        size_t bytes      = 0;
++        size_t eval_calls = 0;
++        double eval_us    = 0.0;
++    };
++
+     stats stats_small; // up to 8 tokens per ubatch
+     stats stats_large;
+     stats stats_copy;  // experts copied from the cache for large batches
+ 
++    bool               exactor_vram_enabled = false;
++    int                exactor_budget       = 8;
++    float              exactor_min_conf     = 1e-4f;
++    exactor_vram_stats stats_exactor;
++    std::vector<moe_cache_lru::fill> prefetch_fills;
++
+     std::vector<device> devices;
+     std::vector<group> groups;
+     std::vector<layer> layers;
+@@ -634,6 +749,45 @@ struct llama_moe_cache::impl {
+                 }
+             }
+         }
++
++        // Enable Exactor predictive RAM -> VRAM prefetch when EXACTOR_PREFETCH_DIR is configured
++        const char * ex_mode = std::getenv("EXACTOR_MODE");
++        const char * ex_dir  = std::getenv("EXACTOR_PREFETCH_DIR");
++        const char * ex_vram = std::getenv("EXACTOR_VRAM_PREFETCH");
++        const bool want_exactor = (ex_vram == nullptr || std::atoi(ex_vram) != 0) &&
++            ((ex_dir != nullptr && ex_dir[0] != '\0') ||
++             (ex_mode != nullptr && std::strcmp(ex_mode, "prefetch") == 0));
++        if (want_exactor) {
++            if (const char * v = std::getenv("EXACTOR_PREFETCH_BUDGET")) {
++                int b = std::atoi(v);
++                if (b >= 0 && b <= 16) {
++                    exactor_budget = b;
++                }
++            }
++            if (const char * v = std::getenv("EXACTOR_PREFETCH_MIN_CONF")) {
++                exactor_min_conf = (float) std::atof(v);
++            } else if (exactor::sidecar_exlt_for(1) != nullptr) {
++                // Calibrated probability threshold for EXLT + EXDR hybrid
++                exactor_min_conf = 0.35f;
++            }
++            exactor_vram_enabled = (exactor_budget > 0);
++            if (exactor_vram_enabled && !no_alloc) {
++                int async_devs = 0;
++                for (device & d : devices) {
++                    if (d.host_bytes == 0) {
++                        continue;
++                    }
++                    ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
++                    d.copy_backend = ggml_backend_dev_init(dev, nullptr);
++                    if (d.copy_backend != nullptr) {
++                        d.prefetch_event = ggml_backend_event_new(dev);
++                        async_devs++;
++                    }
++                }
++                LLAMA_LOG_INFO("%s: EXACTOR RAM->VRAM prefetch enabled (budget=%d, min_conf=%.4f, async_streams=%d)\n",
++                    __func__, exactor_budget, exactor_min_conf, async_devs);
++            }
++        }
+     }
+ 
+     // the device that caches layer il
+@@ -679,7 +833,30 @@ struct llama_moe_cache::impl {
+         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+     }
+ 
++    void wait_prefetch(device & d) {
++        if (!d.prefetch_inflight) {
++            return;
++        }
++        if (d.prefetch_event != nullptr) {
++            ggml_backend_event_synchronize(d.prefetch_event);
++        } else if (d.copy_backend != nullptr) {
++            ggml_backend_synchronize(d.copy_backend);
++        }
++        d.prefetch_inflight = false;
++    }
++
+     ~impl() {
++        for (device & d : devices) {
++            wait_prefetch(d);
++            if (d.prefetch_event != nullptr) {
++                ggml_backend_event_free(d.prefetch_event);
++                d.prefetch_event = nullptr;
++            }
++            if (d.copy_backend != nullptr) {
++                ggml_backend_free(d.copy_backend);
++                d.copy_backend = nullptr;
++            }
++        }
+         log_stats();
+         if (trace != nullptr) {
+             fclose(trace);
+@@ -740,6 +917,8 @@ struct llama_moe_cache::impl {
+             return 0;
+         }
+ 
++        wait_prefetch(devices[g.id]);
++
+         // large batches only read the cache, so the experts used in generation stay in it
+         const int32_t * slots = g.lru.slot_map[b.il];
+         if (slots == nullptr || slots[e] >= g.n_slots) {
+@@ -804,6 +983,47 @@ struct llama_moe_cache::impl {
+         ids.resize(ggml_nelements(sel));
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
++        l.last_ids = ids;
++
++        // Ensure any overlapped RAM->VRAM prefetch from layer il-1 finished DMA before plan()/compute
++        wait_prefetch(devices[g.id]);
++
++        if (l.pending_prefetch_lo != 0 || l.pending_prefetch_hi != 0) {
++            uint64_t used_lo = 0;
++            uint64_t used_hi = 0;
++            for (int32_t e : ids) {
++                if (e >= 0 && e < 64) {
++                    used_lo |= (1ULL << e);
++                } else if (e >= 64 && e < 128) {
++                    used_hi |= (1ULL << (e - 64));
++                }
++            }
++            const int32_t * slots_il = g.lru.slot_map[il];
++            uint64_t h_lo = l.pending_prefetch_lo & used_lo;
++            uint64_t h_hi = l.pending_prefetch_hi & used_hi;
++            for (int e = 0; e < 64 && h_lo != 0; ++e) {
++                if ((h_lo >> e) & 1ULL) {
++                    if (slots_il != nullptr && slots_il[e] < g.n_slots) {
++                        stats_exactor.hits++;
++                    }
++                    h_lo &= ~(1ULL << e);
++                }
++            }
++            for (int e = 0; e < 64 && h_hi != 0; ++e) {
++                if ((h_hi >> e) & 1ULL) {
++                    if (slots_il != nullptr && slots_il[64 + e] < g.n_slots) {
++                        stats_exactor.hits++;
++                    }
++                    h_hi &= ~(1ULL << e);
++                }
++            }
++            uint64_t w_lo = l.pending_prefetch_lo & ~used_lo;
++            uint64_t w_hi = l.pending_prefetch_hi & ~used_hi;
++            while (w_lo) { w_lo &= (w_lo - 1); stats_exactor.wasted++; }
++            while (w_hi) { w_hi &= (w_hi - 1); stats_exactor.wasted++; }
++            l.pending_prefetch_lo = 0;
++            l.pending_prefetch_hi = 0;
++        }
+ 
+         if (trace != nullptr) {
+             write_trace(il, n_used);
+@@ -858,9 +1078,176 @@ struct llama_moe_cache::impl {
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+ 
++        // Launch overlapped RAM->VRAM prefetch for layer il+1 on dedicated async copy stream
++        schedule_exactor_prefetch(il, n_used);
++
+         return true;
+     }
+ 
++    void schedule_exactor_prefetch(int32_t il, int32_t n_used) {
++        if (!exactor_vram_enabled || exactor_budget <= 0 || n_used <= 0) {
++            return;
++        }
++        const int32_t next_il = il + 1;
++        if (next_il >= (int32_t) layers.size()) {
++            return;
++        }
++        const layer & cur_l  = layers[il];
++        layer       & next_l = layers[next_il];
++        if (cur_l.ig < 0 || next_l.ig != cur_l.ig) {
++            return;
++        }
++        group  & g = groups[cur_l.ig];
++        device & d = devices[g.id];
++        if (d.copy_backend == nullptr || g.lru.n_expert > 128) {
++            return;
++        }
++        const char * no_exdr_env = std::getenv("EXACTOR_DISABLE_EXDR");
++        const bool use_exdr = (no_exdr_env == nullptr || std::atoi(no_exdr_env) == 0);
++        const exactor::ExdrTable * tab  = use_exdr ? exactor::sidecar_table_for(il) : nullptr;
++        const exactor::ExltTable * exlt = exactor::sidecar_exlt_for(il);
++        if (tab == nullptr && exlt == nullptr) {
++            return;
++        }
++
++        const int32_t n_expert = g.lru.n_expert;
++        const size_t  n_tokens = ids.size() / (size_t) n_used;
++        if (n_tokens == 0) {
++            return;
++        }
++
++        const int32_t * prev_all = nullptr;
++        if (il > 0 && layers[il - 1].last_ids.size() == ids.size()) {
++            prev_all = layers[il - 1].last_ids.data();
++        }
++
++        float best_scores[128] = {};
++        float tok_scores[128]  = {};
++
++        const auto t0 = std::chrono::steady_clock::now();
++        for (size_t t = 0; t < n_tokens; ++t) {
++            const int32_t * row = ids.data() + t * (size_t) n_used;
++            if (tab != nullptr) {
++                uint64_t emask_lo = 0;
++                uint64_t emask_hi = 0;
++                for (int32_t j = 0; j < n_used; ++j) {
++                    const int32_t e = row[j];
++                    if (e >= 0 && e < 64) {
++                        emask_lo |= (1ULL << e);
++                    } else if (e >= 64 && e < 128) {
++                        emask_hi |= (1ULL << (e - 64));
++                    }
++                }
++                exactor::prefetch_scores_hybrid(*tab, nullptr, 0, nullptr, nullptr, 0,
++                                                emask_lo, emask_hi, n_expert, tok_scores);
++            } else {
++                std::fill(tok_scores, tok_scores + n_expert, 0.0f);
++            }
++            if (exlt != nullptr) {
++                const int32_t * prev_row = prev_all ? (prev_all + t * (size_t) n_used) : nullptr;
++                exactor::exlt_scores(*exlt, row, n_used, prev_row, prev_row ? n_used : 0,
++                                     tok_scores, /*accumulate_max=*/tab != nullptr);
++            }
++            for (int32_t e = 0; e < n_expert; ++e) {
++                if (tok_scores[e] > best_scores[e]) {
++                    best_scores[e] = tok_scores[e];
++                }
++            }
++        }
++        const double eval_us = std::chrono::duration<double, std::micro>(
++            std::chrono::steady_clock::now() - t0).count();
++        stats_exactor.eval_us    += eval_us;
++        stats_exactor.eval_calls += n_tokens;
++
++        const int32_t * next_slots = g.lru.slot_map[next_il];
++        if (next_slots == nullptr) {
++            return;
++        }
++
++        // Select up to exactor_budget highest-confidence experts not already in VRAM for next_il
++        int32_t chosen[16];
++        float   chosen_s[16];
++        int     n_chosen = 0;
++        const int budget = exactor_budget < 16 ? exactor_budget : 16;
++        for (int32_t e = 0; e < n_expert; ++e) {
++            const float sc = best_scores[e];
++            if (sc < exactor_min_conf) {
++                continue;
++            }
++            if (next_slots[e] < g.n_slots) {
++                continue; // already resident in VRAM
++            }
++            int pos = n_chosen;
++            if (n_chosen < budget) {
++                ++n_chosen;
++            } else if (sc <= chosen_s[budget - 1]) {
++                continue;
++            } else {
++                pos = budget - 1;
++            }
++            while (pos > 0 && sc > chosen_s[pos - 1]) {
++                chosen[pos]   = chosen[pos - 1];
++                chosen_s[pos] = chosen_s[pos - 1];
++                --pos;
++            }
++            chosen[pos]   = e;
++            chosen_s[pos] = sc;
++        }
++        if (n_chosen == 0) {
++            return;
++        }
++
++        std::sort(chosen, chosen + n_chosen);
++        prefetch_fills.clear();
++        uint64_t prot_lo = next_l.pending_prefetch_lo;
++        uint64_t prot_hi = next_l.pending_prefetch_hi;
++        for (int i = 0; i < n_chosen; ++i) {
++            const int32_t e = chosen[i];
++            const int32_t s = g.lru.insert_prefetch(il, next_il, e, prot_lo, prot_hi);
++            if (s < 0) {
++                continue;
++            }
++            prefetch_fills.push_back({ e, s });
++            if (e < 64) {
++                next_l.pending_prefetch_lo |= (1ULL << e);
++            } else if (e < 128) {
++                next_l.pending_prefetch_hi |= (1ULL << (e - 64));
++            }
++            stats_exactor.issued++;
++        }
++        if (prefetch_fills.empty()) {
++            return;
++        }
++
++        // Async DMA on dedicated copy stream (overlaps with GPU compute of layer il FFN + layer il+1 attention)
++        size_t bytes = 0;
++        for (size_t ip = 0; ip < next_l.experts.size(); ++ip) {
++            const ggml_tensor * w    = next_l.experts[ip];
++            ggml_tensor       * bank = g.banks[ip];
++            const size_t expert_size = w->nb[2];
++            for (size_t i = 0; i < prefetch_fills.size();) {
++                size_t n = 1;
++                while (i + n < prefetch_fills.size() &&
++                       prefetch_fills[i + n].expert == prefetch_fills[i].expert + (int32_t) n &&
++                       prefetch_fills[i + n].slot   == prefetch_fills[i].slot   + (int32_t) n) {
++                    n++;
++                }
++                ggml_backend_tensor_set_async(d.copy_backend, bank,
++                    (const uint8_t *) w->data + prefetch_fills[i].expert * expert_size,
++                    prefetch_fills[i].slot * expert_size,
++                    n * expert_size);
++                bytes += n * expert_size;
++                i += n;
++            }
++        }
++        stats_exactor.bytes += bytes;
++
++        if (d.prefetch_event != nullptr) {
++            ggml_backend_event_record(d.prefetch_event, d.copy_backend);
++        }
++        d.prefetch_inflight = true;
++    }
++
+     void log_stats() const {
+         auto log = [](const char * name, const stats & st) {
+             const size_t n = st.hits + st.misses;
+@@ -875,6 +1262,17 @@ struct llama_moe_cache::impl {
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }
++        if (exactor_vram_enabled && (stats_exactor.issued > 0 || stats_exactor.eval_calls > 0)) {
++            const double prec = stats_exactor.issued > 0
++                ? 100.0 * (double) stats_exactor.hits / (double) stats_exactor.issued
++                : 0.0;
++            const double mean_us = stats_exactor.eval_calls > 0
++                ? stats_exactor.eval_us / (double) stats_exactor.eval_calls
++                : 0.0;
++            LLAMA_LOG_INFO("llama_moe_cache: EXACTOR RAM->VRAM prefetch: issued = %zu, hits = %zu (prec = %.1f%%), wasted = %zu, prefetched = %.2f MiB, eval = %.2f us/call\n",
++                stats_exactor.issued, stats_exactor.hits, prec, stats_exactor.wasted,
++                stats_exactor.bytes / 1024.0 / 1024.0, mean_us);
++        }
+     }
+ };
+ 
+diff --git a/src/models/exactor-exdr.cpp b/src/models/exactor-exdr.cpp
+new file mode 100755
+index 0000000000..3d8be2588e
+--- /dev/null
++++ b/src/models/exactor-exdr.cpp
+@@ -0,0 +1,1066 @@
++#include "exactor-exdr.h"
++#include <cstring>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
++
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  include <windows.h>
++#else
++#  include <fcntl.h>
++#  include <sys/mman.h>
++#  include <sys/stat.h>
++#  include <unistd.h>
++#endif
++
++namespace exactor {
++
++static inline int parity64(uint64_t v) {
++    v ^= v >> 32; v ^= v >> 16; v ^= v >> 8; v ^= v >> 4;
++    return (int)((0x6996u >> (v & 0xFu)) & 1u);
++}
++
++static inline uint32_t rd32(const uint8_t * p) {
++    uint32_t v; std::memcpy(&v, p, 4); return v;
++}
++
++// EXDR header: "<4sIIII" = 20 bytes (magic, version, n_bits, max_xor, reserved)
++static const size_t HDR_SIZE = 20;
++
++static inline bool is_catch_all(const ExactorRule & r) {
++    return r.pos_lo == 0 && r.pos_hi == 0 && r.neg_lo == 0 && r.neg_hi == 0 && r.n_xor == 0;
++}
++
++bool ExdrTable::parse(const uint8_t * data, size_t len) {
++    if (len < HDR_SIZE || std::memcmp(data, "EXDR", 4) != 0) return false;
++    if (rd32(data + 4) != 1) return false;
++    n_bits  = (int) rd32(data + 8);
++    // max_xor at +12, reserved at +16..19
++    size_t off = HDR_SIZE;
++    while (off + sizeof(ExactorRule) <= len) {
++        ExactorRule r;
++        std::memcpy(&r, data + off, sizeof(r));
++        off += sizeof(r);
++        uint32_t xo = (uint32_t) xors.size();
++        for (int i = 0; i < r.n_xor; ++i) {
++            if (off + sizeof(ExactorXor) > len) return false;
++            ExactorXor x;
++            std::memcpy(&x, data + off, sizeof(x));
++            off += sizeof(x);
++            xors.push_back(x);
++        }
++        if (is_catch_all(r)) {
++            if ((size_t) r.expert_idx >= catch_w.size()) {
++                catch_w.resize((size_t) r.expert_idx + 1, -INFINITY);
++            }
++            catch_w[r.expert_idx] = r.weight + PRIOR_MARGIN;
++        }
++        xor_offsets.push_back(xo);
++        rules.push_back(r);
++    }
++    xor_offsets.push_back((uint32_t) xors.size());
++    return true;
++}
++
++static inline bool eval_rule(const ExdrTable & t, size_t idx,
++                             uint64_t z_lo, uint64_t z_hi) {
++    const ExactorRule & r = t.rules[idx];
++    if (((z_lo & r.pos_lo) != r.pos_lo) || ((~z_lo & r.neg_lo) != r.neg_lo) ||
++        ((z_hi & r.pos_hi) != r.pos_hi) || ((~z_hi & r.neg_hi) != r.neg_hi)) {
++        return false;
++    }
++    uint32_t base = t.xor_offsets[idx];
++    for (int i = 0; i < r.n_xor; ++i) {
++        const ExactorXor & x = t.xors[base + i];
++        int p = parity64(z_lo & x.mask_lo) ^ parity64(z_hi & x.mask_hi);
++        if (p != (x.parity & 1)) return false;
++    }
++    return true;
++}
++
++void route_scores(const ExdrTable & t,
++                  const float * hidden, int n_embd,
++                  const int32_t * dims, const float * thresholds,
++                  int n_experts, float * scores) {
++    uint64_t z_lo = 0, z_hi = 0;
++    int n = t.n_bits < 128 ? t.n_bits : 128;
++    for (int b = 0; b < n; ++b) {
++        const int d = dims[b];
++        if (d >= 0 && d < n_embd && hidden[d] >= thresholds[b]) {
++            if (b < 64) z_lo |= (1ULL << b);
++            else         z_hi |= (1ULL << (b - 64));
++        }
++    }
++    for (int e = 0; e < n_experts; ++e) scores[e] = -INFINITY;
++    for (size_t i = 0; i < t.rules.size(); ++i) {
++        if (eval_rule(t, i, z_lo, z_hi)) {
++            const ExactorRule & r = t.rules[i];
++            if (r.expert_idx < (uint16_t) n_experts && r.weight > scores[r.expert_idx]) {
++                scores[r.expert_idx] = r.weight;
++            }
++        }
++    }
++}
++
++static void binarize(const ExdrTable & t, const float * hidden, int n_embd,
++                     const int32_t * dims, const float * thresholds,
++                     uint64_t & z_lo, uint64_t & z_hi) {
++    z_lo = z_hi = 0;
++    int n = t.n_bits < 128 ? t.n_bits : 128;
++    for (int b = 0; b < n; ++b) {
++        const int d = dims[b];
++        if (d >= 0 && d < n_embd && hidden[d] >= thresholds[b]) {
++            if (b < 64) z_lo |= (1ULL << b);
++            else         z_hi |= (1ULL << (b - 64));
++        }
++    }
++}
++
++void route_scores_hybrid(const ExdrTable & t,
++                         const float * hidden, int n_embd,
++                         const int32_t * dims, const float * thresholds,
++                         int n_experts, float * scores) {
++    uint64_t z_lo, z_hi;
++    binarize(t, hidden, n_embd, dims, thresholds, z_lo, z_hi);
++    for (int e = 0; e < n_experts; ++e) {
++        scores[e] = (e < (int) t.catch_w.size()) ? t.catch_w[e] : -INFINITY;
++    }
++    for (size_t i = 0; i < t.rules.size(); ++i) {
++        const ExactorRule & r = t.rules[i];
++        if (is_catch_all(r)) continue;
++        if (r.expert_idx >= (uint16_t) n_experts) continue;
++        if (eval_rule(t, i, z_lo, z_hi) && r.weight > scores[r.expert_idx]) {
++            scores[r.expert_idx] = r.weight;
++        }
++    }
++}
++
++void prefetch_scores_hybrid(const ExdrTable & t,
++                            const float * hidden, int n_embd,
++                            const int32_t * dims, const float * thresholds,
++                            int n_dims, uint64_t emask_lo, uint64_t emask_hi,
++                            int n_experts, float * scores) {
++    uint64_t z_lo = 0;
++    uint64_t z_hi = 0;
++    if (n_experts > 64 || dims == nullptr || thresholds == nullptr || n_dims <= 0) {
++        // 128-expert exact bitmask mode (e.g. Qwen3-MoE 128 experts)
++        z_lo = emask_lo;
++        z_hi = emask_hi;
++    } else {
++        const int n = n_dims < 64 ? n_dims : 64;
++        for (int b = 0; b < n; ++b) {
++            const int d = dims[b];
++            if (d >= 0 && d < n_embd && hidden[d] >= thresholds[b]) {
++                z_lo |= (1ULL << b);
++            }
++        }
++        z_hi = emask_lo;
++    }
++    for (int e = 0; e < n_experts; ++e) {
++        scores[e] = 0.0f;
++    }
++    for (size_t i = 0; i < t.rules.size(); ++i) {
++        const ExactorRule & r = t.rules[i];
++        if (is_catch_all(r)) continue;
++        if (r.expert_idx >= (uint16_t) n_experts) continue;
++        if (eval_rule(t, i, z_lo, z_hi) && r.weight > scores[r.expert_idx]) {
++            scores[r.expert_idx] = r.weight;
++        }
++    }
++}
++
++const ExdrTable * sidecar_table_for(int layer_idx) {
++    static std::mutex g_sc_mu;
++    static std::array<std::unique_ptr<ExdrTable>, 128> g_sc_tables;
++    static std::array<bool, 128> g_sc_probed{};
++
++    if (layer_idx < 0 || layer_idx >= 128) return nullptr;
++    {
++        std::lock_guard<std::mutex> lk(g_sc_mu);
++        if (g_sc_probed[layer_idx]) {
++            return g_sc_tables[layer_idx].get();
++        }
++    }
++
++    const char * dir = std::getenv("EXACTOR_PREFETCH_DIR");
++    std::unique_ptr<ExdrTable> loaded;
++    if (dir != nullptr && dir[0] != '\0') {
++        char path[512];
++        std::snprintf(path, sizeof(path), "%s/L%d.exdr", dir, layer_idx);
++        if (FILE * f = std::fopen(path, "rb")) {
++            std::fseek(f, 0, SEEK_END);
++            long sz = std::ftell(f);
++            std::fseek(f, 0, SEEK_SET);
++            if (sz > 0) {
++                std::vector<uint8_t> buf((size_t) sz);
++                if (std::fread(buf.data(), 1, (size_t) sz, f) == (size_t) sz) {
++                    auto tab = std::make_unique<ExdrTable>();
++                    if (tab->parse(buf.data(), buf.size())) {
++                        loaded = std::move(tab);
++                    }
++                }
++            }
++            std::fclose(f);
++        }
++    }
++
++    std::lock_guard<std::mutex> lk(g_sc_mu);
++    if (!g_sc_probed[layer_idx]) {
++        g_sc_tables[layer_idx] = std::move(loaded);
++        g_sc_probed[layer_idx] = true;
++    }
++    return g_sc_tables[layer_idx].get();
++}
++
++bool ExltTable::parse(const uint8_t * data, size_t len) {
++    if (len < 20 || std::memcmp(data, "EXLT", 4) != 0) return false;
++    if (rd32(data + 4) != 1) return false;
++    n_experts = (int) rd32(data + 8);
++    n_inputs  = (int) rd32(data + 12);
++    std::memcpy(&scale, data + 16, sizeof(float));
++    if (n_experts <= 0 || n_experts > 256 || n_inputs <= 0 || n_inputs > 512) return false;
++    const size_t need = 20 + (size_t) n_experts * sizeof(float) + (size_t) n_inputs * (size_t) n_experts;
++    if (len < need) return false;
++    bias.resize((size_t) n_experts);
++    std::memcpy(bias.data(), data + 20, (size_t) n_experts * sizeof(float));
++    weights.resize((size_t) n_inputs * (size_t) n_experts);
++    std::memcpy(weights.data(), data + 20 + (size_t) n_experts * sizeof(float), weights.size());
++    return true;
++}
++
++const ExltTable * sidecar_exlt_for(int layer_idx) {
++    static std::mutex g_exlt_mu;
++    static std::array<std::unique_ptr<ExltTable>, 128> g_exlt_tables;
++    static std::array<bool, 128> g_exlt_probed{};
++    if (layer_idx < 0 || layer_idx >= 128) return nullptr;
++    {
++        std::lock_guard<std::mutex> lk(g_exlt_mu);
++        if (g_exlt_probed[layer_idx]) return g_exlt_tables[layer_idx].get();
++    }
++    const char * dir = std::getenv("EXACTOR_PREFETCH_DIR");
++    std::unique_ptr<ExltTable> loaded;
++    if (dir != nullptr && dir[0] != '\0') {
++        char path[512];
++        std::snprintf(path, sizeof(path), "%s/L%d.exlt", dir, layer_idx);
++        if (FILE * f = std::fopen(path, "rb")) {
++            std::fseek(f, 0, SEEK_END);
++            long sz = std::ftell(f);
++            std::fseek(f, 0, SEEK_SET);
++            if (sz > 0) {
++                std::vector<uint8_t> buf((size_t) sz);
++                if (std::fread(buf.data(), 1, (size_t) sz, f) == (size_t) sz) {
++                    auto tab = std::make_unique<ExltTable>();
++                    if (tab->parse(buf.data(), buf.size())) loaded = std::move(tab);
++                }
++            }
++            std::fclose(f);
++        }
++    }
++    std::lock_guard<std::mutex> lk(g_exlt_mu);
++    if (!g_exlt_probed[layer_idx]) {
++        g_exlt_tables[layer_idx] = std::move(loaded);
++        g_exlt_probed[layer_idx] = true;
++    }
++    return g_exlt_tables[layer_idx].get();
++}
++
++void exlt_scores(const ExltTable & t,
++                 const int32_t * cur_ids, int k_cur,
++                 const int32_t * prev_ids, int k_prev,
++                 float * scores, bool accumulate_max) {
++    const int ne = t.n_experts;
++    int32_t acc[256] = {};
++    if (cur_ids != nullptr) {
++        for (int j = 0; j < k_cur; ++j) {
++            const int e = cur_ids[j];
++            if (e >= 0 && e < ne && e < t.n_inputs) {
++                const int8_t * row = t.weights.data() + (size_t) e * (size_t) ne;
++                for (int c = 0; c < ne; ++c) acc[c] += (int32_t) row[c];
++            }
++        }
++    }
++    if (prev_ids != nullptr && t.n_inputs >= 2 * ne) {
++        for (int j = 0; j < k_prev; ++j) {
++            const int e = prev_ids[j];
++            if (e >= 0 && e < ne) {
++                const int8_t * row = t.weights.data() + (size_t) (ne + e) * (size_t) ne;
++                for (int c = 0; c < ne; ++c) acc[c] += (int32_t) row[c];
++            }
++        }
++    }
++    const float * bias = t.bias.data();
++    const float sc = t.scale;
++    for (int c = 0; c < ne; ++c) {
++        float p = bias[c] + sc * (float) acc[c];
++        if (p < 0.0f) p = 0.0f;
++        else if (p > 1.0f) p = 1.0f;
++        if (accumulate_max) {
++            if (p > scores[c]) scores[c] = p;
++        } else {
++            scores[c] = p;
++        }
++    }
++}
++
++bool is_prefetch_meta(const uint8_t * data, size_t len) {
++    if (!data || len == 0) return false;
++    const char * s = reinterpret_cast<const char *>(data);
++    // Simple substring check for `"mode": "prefetch"` or `"mode":"prefetch"`
++    const char * p = s;
++    const char * end = s + len;
++    while (p < end) {
++        const char * m = (const char *) std::memchr(p, 'p', (size_t) (end - p));
++        if (!m) break;
++        if ((size_t) (end - m) >= 8 && std::memcmp(m, "prefetch", 8) == 0) {
++            return true;
++        }
++        p = m + 1;
++    }
++    return false;
++}
++
++namespace {
++
++constexpr int MAX_LAYERS  = 128;
++constexpr int MAX_EXPERTS = 128;
++
++struct BitMask128 {
++    uint64_t lo = 0;
++    uint64_t hi = 0;
++    bool test(int e) const {
++        if (e < 0 || e >= MAX_EXPERTS) return false;
++        return e < 64 ? (((lo >> e) & 1ULL) != 0) : (((hi >> (e - 64)) & 1ULL) != 0);
++    }
++    void set(int e) {
++        if (e < 0 || e >= MAX_EXPERTS) return;
++        if (e < 64) lo |= (1ULL << e); else hi |= (1ULL << (e - 64));
++    }
++    void clear(int e) {
++        if (e < 0 || e >= MAX_EXPERTS) return;
++        if (e < 64) lo &= ~(1ULL << e); else hi &= ~(1ULL << (e - 64));
++    }
++};
++
++struct TinyLru {
++    uint8_t    order[MAX_EXPERTS] = {}; // MRU at [0], LRU at [size-1]
++    int        size               = 0;
++    int        capacity           = 24;
++    BitMask128 resident_mask;
++    BitMask128 prefetched_mask;  // resident via prefetch & not yet demand-touched
++    BitMask128 victims_this_step;
++
++    bool contains(int e) const {
++        return resident_mask.test(e);
++    }
++
++    void touch_mru(int e) {
++        int pos = -1;
++        for (int i = 0; i < size; ++i) {
++            if (order[i] == (uint8_t) e) { pos = i; break; }
++        }
++        if (pos > 0) {
++            for (int i = pos; i > 0; --i) order[i] = order[i - 1];
++            order[0] = (uint8_t) e;
++        }
++    }
++
++    int insert(int e, bool is_prefetch) {
++        int evicted = -1;
++        if (contains(e)) {
++            touch_mru(e);
++            if (!is_prefetch) prefetched_mask.clear(e);
++            return -1;
++        }
++        if (size >= capacity) {
++            evicted = (int) order[size - 1];
++            resident_mask.clear(evicted);
++            prefetched_mask.clear(evicted);
++            --size;
++        }
++        for (int i = size; i > 0; --i) order[i] = order[i - 1];
++        order[0] = (uint8_t) e;
++        ++size;
++        resident_mask.set(e);
++        if (is_prefetch) {
++            prefetched_mask.set(e);
++        } else {
++            prefetched_mask.clear(e);
++        }
++        return evicted;
++    }
++};
++
++struct LayerTelemetry {
++    TinyLru    pre_lru;
++    TinyLru    base_lru; // shadow LRU-only baseline for exact live comparison
++    BitMask128 pending_prefetched;
++    uint64_t   tokens_seen        = 0;
++
++    uint64_t total_accesses     = 0;
++    uint64_t warm_hits          = 0;
++    uint64_t prefetch_hits      = 0;
++    uint64_t sync_stalls        = 0;
++    uint64_t base_sync_stalls   = 0;
++    uint64_t prefetches_issued  = 0;
++    uint64_t wasted_prefetches  = 0;
++    uint64_t eviction_pollution = 0;
++
++    // Buffered per-token predictions for batched prefill / perplexity replay
++    std::vector<float> batch_scores;
++    int                batch_n_tokens  = 0;
++    int                batch_n_experts = 0;
++};
++
++void os_prefetch_ranges(const std::vector<PrefetchRange> & ranges) {
++    if (ranges.empty()) return;
++#ifdef _WIN32
++    using PrefetchFn = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
++    static PrefetchFn pPrefetch = []() -> PrefetchFn {
++        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
++        return hK32 ? (PrefetchFn) (void *) GetProcAddress(hK32, "PrefetchVirtualMemory") : nullptr;
++    }();
++    if (!pPrefetch) return;
++    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
++    entries.reserve(ranges.size());
++    for (const auto & r : ranges) {
++        if (!r.addr || r.len == 0) continue;
++        WIN32_MEMORY_RANGE_ENTRY e;
++        e.VirtualAddress = const_cast<void *>(r.addr);
++        e.NumberOfBytes  = (SIZE_T) r.len;
++        entries.push_back(e);
++    }
++    if (!entries.empty()) {
++        pPrefetch(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0);
++    }
++#else
++    static const size_t page_sz = (size_t) sysconf(_SC_PAGESIZE);
++    for (const auto & r : ranges) {
++        if (!r.addr || r.len == 0) continue;
++        uintptr_t start = (uintptr_t) r.addr;
++        uintptr_t aligned = start & ~(page_sz - 1);
++        size_t len = (start - aligned) + r.len;
++        posix_madvise((void *) aligned, len, POSIX_MADV_WILLNEED);
++    }
++#endif
++}
++
++#pragma pack(push, 1)
++struct ExcpHeader {
++    char     magic[4];
++    uint32_t version;
++    uint32_t n_layers;
++    uint32_t n_experts;
++    uint64_t table_offset;
++    uint64_t data_offset;
++    uint8_t  reserved[32];
++};
++static_assert(sizeof(ExcpHeader) == 64, "ExcpHeader must be 64 bytes");
++
++struct ExcpEntry {
++    uint64_t offset;
++    uint32_t gate_bytes;
++    uint32_t up_bytes;
++    uint32_t down_bytes;
++    uint32_t total_bytes;
++};
++static_assert(sizeof(ExcpEntry) == 24, "ExcpEntry must be 24 bytes");
++#pragma pack(pop)
++
++struct ExcpCircuitMap {
++    const uint8_t *        base      = nullptr;
++    size_t                 file_size = 0;
++    uint32_t               n_layers  = 0;
++    uint32_t               n_experts = 0;
++    std::vector<ExcpEntry> entries;
++#ifdef _WIN32
++    HANDLE hFile = INVALID_HANDLE_VALUE;
++    HANDLE hMap  = nullptr;
++#else
++    int    fd    = -1;
++#endif
++
++    bool open(const char * path) {
++        if (!path || path[0] == '\0') return false;
++#ifdef _WIN32
++        hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
++                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++        if (hFile == INVALID_HANDLE_VALUE) return false;
++        LARGE_INTEGER li{};
++        if (!GetFileSizeEx(hFile, &li) || li.QuadPart < (LONGLONG) sizeof(ExcpHeader)) {
++            close();
++            return false;
++        }
++        file_size = (size_t) li.QuadPart;
++        hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
++        if (!hMap) { close(); return false; }
++        base = (const uint8_t *) MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
++        if (!base) { close(); return false; }
++#else
++        fd = ::open(path, O_RDONLY);
++        if (fd < 0) return false;
++        struct stat st{};
++        if (::fstat(fd, &st) != 0 || (size_t) st.st_size < sizeof(ExcpHeader)) {
++            close();
++            return false;
++        }
++        file_size = (size_t) st.st_size;
++        void * p = ::mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
++        if (p == MAP_FAILED) { close(); return false; }
++        base = (const uint8_t *) p;
++#endif
++        ExcpHeader hdr{};
++        std::memcpy(&hdr, base, sizeof(hdr));
++        if (std::memcmp(hdr.magic, "EXCP", 4) != 0 || hdr.version != 1) {
++            close();
++            return false;
++        }
++        const size_t n_ent = (size_t) hdr.n_layers * (size_t) hdr.n_experts;
++        if (hdr.table_offset + n_ent * sizeof(ExcpEntry) > file_size) {
++            close();
++            return false;
++        }
++        n_layers  = hdr.n_layers;
++        n_experts = hdr.n_experts;
++        entries.resize(n_ent);
++        std::memcpy(entries.data(), base + hdr.table_offset, n_ent * sizeof(ExcpEntry));
++        return true;
++    }
++
++    const ExcpEntry * get(int layer, int expert) const {
++        if (!base || layer < 0 || expert < 0) return nullptr;
++        if ((uint32_t) layer >= n_layers || (uint32_t) expert >= n_experts) return nullptr;
++        return &entries[(size_t) layer * (size_t) n_experts + (size_t) expert];
++    }
++
++    void close() {
++#ifdef _WIN32
++        if (base) { UnmapViewOfFile(base); base = nullptr; }
++        if (hMap) { CloseHandle(hMap); hMap = nullptr; }
++        if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }
++#else
++        if (base) { ::munmap(const_cast<uint8_t *>(base), file_size); base = nullptr; }
++        if (fd >= 0) { ::close(fd); fd = -1; }
++#endif
++    }
++
++    ~ExcpCircuitMap() { close(); }
++};
++
++static size_t coalesce_adjacent_ranges(std::vector<PrefetchRange> & ranges) {
++    if (ranges.size() <= 1) return 0;
++    std::sort(ranges.begin(), ranges.end(), [](const PrefetchRange & a, const PrefetchRange & b) {
++        return (uintptr_t) a.addr < (uintptr_t) b.addr;
++    });
++    size_t merged = 0;
++    size_t out = 0;
++    for (size_t i = 1; i < ranges.size(); ++i) {
++        uintptr_t cur_end  = (uintptr_t) ranges[out].addr + ranges[out].len;
++        uintptr_t next_beg = (uintptr_t) ranges[i].addr;
++        uintptr_t next_end = next_beg + ranges[i].len;
++        if (next_beg <= cur_end) {
++            if (next_end > cur_end) {
++                ranges[out].len = (size_t) (next_end - (uintptr_t) ranges[out].addr);
++            }
++            ++merged;
++        } else {
++            ranges[++out] = ranges[i];
++        }
++    }
++    ranges.resize(out + 1);
++    return merged;
++}
++
++struct PrefetchEngineImpl {
++    int   cache_cap       = 24;
++    int   prefetch_budget = 4;
++    float min_conf        = 1e-4f;
++    bool  stats_enabled   = false;
++    bool  sync_prefetch   = false;
++
++    ExcpCircuitMap circuit_map;
++
++    std::array<LayerTelemetry, MAX_LAYERS> layers;
++
++    std::mutex              q_mu;
++    std::condition_variable q_cv;
++    std::deque<std::vector<PrefetchRange>> queue;
++    bool                    stop_worker = false;
++    std::thread             worker;
++
++    std::atomic<uint64_t>   total_bytes_prefetched{0};
++    std::atomic<uint64_t>   total_os_calls{0};
++    std::atomic<uint64_t>   total_ranges_merged{0};
++    std::atomic<uint64_t>   total_eval_calls{0};
++    double                  total_eval_us = 0.0;
++    std::mutex              stat_mu;
++
++    PrefetchEngineImpl() {
++        if (const char * v = std::getenv("EXACTOR_CACHE_CAP")) {
++            int c = std::atoi(v);
++            if (c >= 8 && c <= MAX_EXPERTS) cache_cap = c;
++        }
++        if (const char * v = std::getenv("EXACTOR_PREFETCH_BUDGET")) {
++            int b = std::atoi(v);
++            if (b >= 0 && b <= 16) prefetch_budget = b;
++        }
++        if (const char * v = std::getenv("EXACTOR_PREFETCH_MIN_CONF")) {
++            min_conf = (float) std::atof(v);
++        }
++        if (const char * v = std::getenv("EXACTOR_PREFETCH_STATS")) {
++            stats_enabled = (std::atoi(v) != 0);
++        }
++        if (const char * v = std::getenv("EXACTOR_SYNC_PREFETCH")) {
++            sync_prefetch = (std::atoi(v) != 0);
++        }
++        if (const char * cf = std::getenv("EXACTOR_CIRCUIT_FILE")) {
++            if (!circuit_map.open(cf)) {
++                std::fprintf(stderr, "EXACTOR warning: failed to open EXCP circuit file '%s'\n", cf);
++            }
++        }
++        for (auto & lt : layers) {
++            lt.pre_lru.capacity  = cache_cap;
++            lt.base_lru.capacity = cache_cap;
++        }
++        if (!sync_prefetch) {
++            worker = std::thread([this]() { worker_loop(); });
++        }
++    }
++
++    ~PrefetchEngineImpl() {
++        if (worker.joinable()) {
++            {
++                std::lock_guard<std::mutex> lk(q_mu);
++                stop_worker = true;
++            }
++            q_cv.notify_one();
++            worker.join();
++        }
++        if (stats_enabled) {
++            print_stats();
++        }
++    }
++
++    void worker_loop() {
++        for (;;) {
++            std::vector<PrefetchRange> batch;
++            {
++                std::unique_lock<std::mutex> lk(q_mu);
++                q_cv.wait(lk, [this]() { return stop_worker || !queue.empty(); });
++                if (stop_worker && queue.empty()) return;
++                // Coalesce if multiple batches queued so worker never falls behind
++                batch = std::move(queue.front());
++                queue.pop_front();
++                while (!queue.empty() && batch.size() < 64) {
++                    auto next = std::move(queue.front());
++                    queue.pop_front();
++                    batch.insert(batch.end(), next.begin(), next.end());
++                }
++            }
++            os_prefetch_ranges(batch);
++            total_os_calls.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++
++    void submit(std::vector<PrefetchRange> && ranges) {
++        if (ranges.empty()) return;
++        size_t bytes = 0;
++        for (const auto & r : ranges) bytes += r.len;
++        total_bytes_prefetched.fetch_add(bytes, std::memory_order_relaxed);
++        if (sync_prefetch) {
++            os_prefetch_ranges(ranges);
++            total_os_calls.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> lk(q_mu);
++            // Bound queue depth so prefetch stays fresh for imminent layers
++            if (queue.size() >= 8) {
++                queue.pop_front();
++            }
++            queue.push_back(std::move(ranges));
++        }
++        q_cv.notify_one();
++    }
++
++    void print_stats() const {
++        uint64_t tot_acc = 0, tot_warm = 0, tot_phit = 0, tot_stall = 0;
++        uint64_t tot_base_stall = 0, tot_piss = 0, tot_pwaste = 0, tot_poll = 0;
++        int active_layers = 0;
++        for (int l = 1; l < MAX_LAYERS; ++l) {
++            const auto & lt = layers[l];
++            if (lt.total_accesses == 0) continue;
++            ++active_layers;
++            tot_acc        += lt.total_accesses;
++            tot_warm       += lt.warm_hits;
++            tot_phit       += lt.prefetch_hits;
++            tot_stall      += lt.sync_stalls;
++            tot_base_stall += lt.base_sync_stalls;
++            tot_piss       += lt.prefetches_issued;
++            tot_pwaste     += lt.wasted_prefetches;
++            tot_poll       += lt.eviction_pollution;
++        }
++        if (tot_acc == 0) return;
++        const double lru_sr = 100.0 * (double) tot_base_stall / (double) tot_acc;
++        const double pre_sr = 100.0 * (double) tot_stall      / (double) tot_acc;
++        const double red    = tot_base_stall > 0
++            ? 100.0 * (double) ((int64_t) tot_base_stall - (int64_t) tot_stall) / (double) tot_base_stall
++            : 0.0;
++        const double prec   = tot_piss > 0 ? 100.0 * (double) tot_phit / (double) tot_piss : 0.0;
++        const uint64_t true_miss = tot_stall + tot_phit;
++        const double io_amp = true_miss > 0 ? (double) (tot_stall + tot_piss) / (double) true_miss : 1.0;
++        const uint64_t calls = total_eval_calls.load(std::memory_order_relaxed);
++        const double mean_us = calls > 0 ? total_eval_us / (double) calls : 0.0;
++
++        std::fprintf(stderr,
++            "\n================ EXACTOR PREFETCH STATS (live llama.cpp) ================\n"
++            "  Config       : cache_cap=%d/%u, budget=%d, min_conf=%.4f, sync=%d, excp=%s\n"
++            "  Layers active: %d transitions | total expert accesses: %llu\n"
++            "  LRU-only     : sync_stalls=%llu (%.2f%%)\n"
++            "  EXACTOR Isl. : sync_stalls=%llu (%.2f%%) | vs LRU: %+.1f%% stalls\n"
++            "  Prefetch     : issued=%llu, hits=%llu (prec=%.1f%%), wasted=%llu, pollution=%llu\n"
++            "  I/O & Index  : IO_Amp=%.2f | prefetched=%.1f MB (%llu OS calls, %llu coalesced) | island_eval=%.2f us/call\n"
++            "=========================================================================\n",
++            cache_cap, circuit_map.base ? circuit_map.n_experts : 64u,
++            prefetch_budget, min_conf, (int) sync_prefetch,
++            circuit_map.base ? "on" : "off",
++            active_layers, (unsigned long long) tot_acc,
++            (unsigned long long) tot_base_stall, lru_sr,
++            (unsigned long long) tot_stall, pre_sr, red,
++            (unsigned long long) tot_piss, (unsigned long long) tot_phit, prec,
++            (unsigned long long) tot_pwaste, (unsigned long long) tot_poll,
++            io_amp,
++            (double) total_bytes_prefetched.load(std::memory_order_relaxed) / (1024.0 * 1024.0),
++            (unsigned long long) total_os_calls.load(std::memory_order_relaxed),
++            (unsigned long long) total_ranges_merged.load(std::memory_order_relaxed),
++            mean_us);
++    }
++};
++
++PrefetchEngineImpl & impl() {
++    static PrefetchEngineImpl g_impl;
++    return g_impl;
++}
++
++} // namespace
++
++PrefetchEngine & PrefetchEngine::instance() {
++    static PrefetchEngine g_engine;
++    return g_engine;
++}
++
++bool PrefetchEngine::stats_enabled() const {
++    return impl().stats_enabled;
++}
++
++static void replay_one_token_locked(LayerTelemetry & lt,
++                                    const float * pred_scores, int n_exp,
++                                    int budget, float min_conf,
++                                    const int32_t * true_experts, int k) {
++    const bool counting = lt.tokens_seen >= 32;
++    lt.tokens_seen++;
++
++    // Phase 1: Prefetch admission against current resident_mask
++    BitMask128 pre_this;
++    BitMask128 victims;
++    if (pred_scores != nullptr && budget > 0) {
++        int chosen[16];
++        float chosen_s[16];
++        int n_chosen = 0;
++        const int lim = budget < 16 ? budget : 16;
++        const BitMask128 res_mask = lt.pre_lru.resident_mask;
++        for (int e = 0; e < n_exp; ++e) {
++            const float s = pred_scores[e];
++            if (s < min_conf) continue;
++            if (res_mask.test(e)) continue;
++            int pos = n_chosen;
++            while (pos > 0 && chosen_s[pos - 1] < s) {
++                if (pos < lim) {
++                    chosen[pos]   = chosen[pos - 1];
++                    chosen_s[pos] = chosen_s[pos - 1];
++                }
++                --pos;
++            }
++            if (pos < lim) {
++                chosen[pos]   = e;
++                chosen_s[pos] = s;
++                if (n_chosen < lim) ++n_chosen;
++            }
++        }
++        for (int i = 0; i < n_chosen; ++i) {
++            int e = chosen[i];
++            int v = lt.pre_lru.insert(e, true);
++            if (v >= 0) victims.set(v);
++            pre_this.set(e);
++            if (counting) lt.prefetches_issued++;
++        }
++    }
++
++    // Phase 2: Exact router demand
++    BitMask128 used_mask;
++    for (int j = 0; j < k; ++j) {
++        const int e = true_experts[j];
++        if (e < 0 || e >= MAX_EXPERTS) continue;
++        used_mask.set(e);
++        if (counting) lt.total_accesses++;
++
++        if (lt.base_lru.contains(e)) {
++            lt.base_lru.touch_mru(e);
++        } else {
++            if (counting) lt.base_sync_stalls++;
++            lt.base_lru.insert(e, false);
++        }
++
++        if (lt.pre_lru.contains(e)) {
++            const bool was_pre = lt.pre_lru.prefetched_mask.test(e);
++            lt.pre_lru.prefetched_mask.clear(e);
++            lt.pre_lru.touch_mru(e);
++            if (counting) {
++                if (was_pre) lt.prefetch_hits++;
++                else         lt.warm_hits++;
++            }
++        } else {
++            if (counting) {
++                lt.sync_stalls++;
++                if (victims.test(e)) lt.eviction_pollution++;
++            }
++            lt.pre_lru.insert(e, false);
++        }
++    }
++
++    if (counting && (pre_this.lo != 0 || pre_this.hi != 0)) {
++        uint64_t u_lo = pre_this.lo & ~used_mask.lo;
++        uint64_t u_hi = pre_this.hi & ~used_mask.hi;
++        while (u_lo) { u_lo &= (u_lo - 1); lt.wasted_prefetches++; }
++        while (u_hi) { u_hi &= (u_hi - 1); lt.wasted_prefetches++; }
++    }
++}
++
++void PrefetchEngine::record_batch_predictions(int target_layer,
++                                              const float * scores_flat, int n_tokens, int n_experts,
++                                              const uint8_t * gate_base, size_t gate_stride,
++                                              const uint8_t * up_base,   size_t up_stride,
++                                              const uint8_t * down_base, size_t down_stride,
++                                              double eval_us) {
++    if (target_layer <= 0 || target_layer >= MAX_LAYERS || n_tokens <= 0) return;
++    auto & g = impl();
++    const int n_exp = n_experts < MAX_EXPERTS ? n_experts : MAX_EXPERTS;
++
++    // Coalesce union of predicted experts across batch for immediate OS prefetch
++    BitMask128 union_mask;
++    for (int t = 0; t < n_tokens; ++t) {
++        const float * row = scores_flat + (size_t) t * (size_t) n_experts;
++        for (int e = 0; e < n_exp; ++e) {
++            if (row[e] >= g.min_conf) union_mask.set(e);
++        }
++    }
++
++    {
++        std::lock_guard<std::mutex> lk(g.stat_mu);
++        g.total_eval_us += eval_us;
++        g.total_eval_calls.fetch_add((uint64_t) n_tokens, std::memory_order_relaxed);
++        auto & lt = g.layers[target_layer];
++        if (g.stats_enabled) {
++            lt.batch_n_tokens  = n_tokens;
++            lt.batch_n_experts = n_experts;
++            lt.batch_scores.assign(scores_flat, scores_flat + (size_t) n_tokens * (size_t) n_experts);
++        }
++        // Skip experts already resident in OS cache approximation
++        union_mask.lo &= ~lt.pre_lru.resident_mask.lo;
++        union_mask.hi &= ~lt.pre_lru.resident_mask.hi;
++    }
++
++    if (union_mask.lo != 0 || union_mask.hi != 0) {
++        std::vector<PrefetchRange> ranges;
++        if (g.circuit_map.base != nullptr) {
++            for (int e = 0; e < n_exp; ++e) {
++                if (!union_mask.test(e)) continue;
++                if (const ExcpEntry * ent = g.circuit_map.get(target_layer, e)) {
++                    ranges.push_back({ g.circuit_map.base + ent->offset, (size_t) ent->total_bytes });
++                }
++            }
++            const size_t merged = coalesce_adjacent_ranges(ranges);
++            if (merged > 0) g.total_ranges_merged.fetch_add(merged, std::memory_order_relaxed);
++        } else {
++            for (int e = 0; e < n_exp; ++e) {
++                if (!union_mask.test(e)) continue;
++                const size_t idx = (size_t) e;
++                if (gate_base && gate_stride) ranges.push_back({ gate_base + idx * gate_stride, gate_stride });
++                if (up_base   && up_stride)   ranges.push_back({ up_base   + idx * up_stride,   up_stride   });
++                if (down_base && down_stride) ranges.push_back({ down_base + idx * down_stride, down_stride });
++            }
++        }
++        submit_ranges(std::move(ranges));
++    }
++}
++
++void PrefetchEngine::on_batch_arrival(int layer_idx, const int32_t * true_experts_flat,
++                                      int n_tokens, int k) {
++    if (layer_idx <= 0 || layer_idx >= MAX_LAYERS || n_tokens <= 0) return;
++    auto & g = impl();
++    std::lock_guard<std::mutex> lk(g.stat_mu);
++    auto & lt = g.layers[layer_idx];
++    const bool has_pred = g.stats_enabled && lt.batch_n_tokens == n_tokens &&
++                          !lt.batch_scores.empty();
++    const int n_exp = lt.batch_n_experts < MAX_EXPERTS ? lt.batch_n_experts : MAX_EXPERTS;
++    for (int t = 0; t < n_tokens; ++t) {
++        const float * pred = has_pred
++            ? (lt.batch_scores.data() + (size_t) t * (size_t) lt.batch_n_experts)
++            : nullptr;
++        replay_one_token_locked(lt, pred, n_exp, g.prefetch_budget, g.min_conf,
++                                true_experts_flat + (size_t) t * (size_t) k, k);
++    }
++    lt.batch_scores.clear();
++    lt.batch_n_tokens = 0;
++}
++
++void PrefetchEngine::on_layer_arrival(int layer_idx, const int32_t * true_experts, int k) {
++    if (layer_idx <= 0 || layer_idx >= MAX_LAYERS) return;
++    auto & g  = impl();
++    auto & lt = g.layers[layer_idx];
++    std::lock_guard<std::mutex> lk(g.stat_mu);
++
++    const bool counting = lt.tokens_seen >= 32;
++    lt.tokens_seen++;
++
++    BitMask128 used_mask;
++    for (int j = 0; j < k; ++j) {
++        const int e = true_experts[j];
++        if (e < 0 || e >= MAX_EXPERTS) continue;
++        used_mask.set(e);
++
++        if (counting) lt.total_accesses++;
++
++        if (lt.base_lru.contains(e)) {
++            lt.base_lru.touch_mru(e);
++        } else {
++            if (counting) lt.base_sync_stalls++;
++            lt.base_lru.insert(e, false);
++        }
++
++        if (lt.pre_lru.contains(e)) {
++            const bool was_pre = lt.pre_lru.prefetched_mask.test(e);
++            lt.pre_lru.prefetched_mask.clear(e);
++            lt.pre_lru.touch_mru(e);
++            if (counting) {
++                if (was_pre) lt.prefetch_hits++;
++                else         lt.warm_hits++;
++            }
++        } else {
++            if (counting) {
++                lt.sync_stalls++;
++                if (lt.pre_lru.victims_this_step.test(e)) {
++                    lt.eviction_pollution++;
++                }
++            }
++            lt.pre_lru.insert(e, false);
++        }
++    }
++
++    if (counting && (lt.pending_prefetched.lo != 0 || lt.pending_prefetched.hi != 0)) {
++        uint64_t u_lo = lt.pending_prefetched.lo & ~used_mask.lo;
++        uint64_t u_hi = lt.pending_prefetched.hi & ~used_mask.hi;
++        while (u_lo) { u_lo &= (u_lo - 1); lt.wasted_prefetches++; }
++        while (u_hi) { u_hi &= (u_hi - 1); lt.wasted_prefetches++; }
++    }
++    lt.pending_prefetched        = {};
++    lt.pre_lru.victims_this_step = {};
++}
++
++int PrefetchEngine::schedule_prefetch(int target_layer,
++                                      const float * scores, int n_experts,
++                                      const uint8_t * gate_base, size_t gate_stride,
++                                      const uint8_t * up_base,   size_t up_stride,
++                                      const uint8_t * down_base, size_t down_stride,
++                                      double eval_us) {
++    if (target_layer <= 0 || target_layer >= MAX_LAYERS) return 0;
++    auto & g = impl();
++    const int n_exp = n_experts < MAX_EXPERTS ? n_experts : MAX_EXPERTS;
++
++    int chosen[16];
++    float chosen_s[16];
++    int n_chosen = 0;
++    const int budget = g.prefetch_budget < 16 ? g.prefetch_budget : 16;
++
++    {
++        std::lock_guard<std::mutex> lk(g.stat_mu);
++        g.total_eval_us += eval_us;
++        g.total_eval_calls.fetch_add(1, std::memory_order_relaxed);
++
++        auto & lt = g.layers[target_layer];
++        const bool counting = lt.tokens_seen >= 32;
++        const BitMask128 res_mask = lt.pre_lru.resident_mask;
++
++        for (int e = 0; e < n_exp; ++e) {
++            const float s = scores[e];
++            if (s < g.min_conf) continue;
++            if (res_mask.test(e)) continue; // already warm in RAM -> skip!
++            int pos = n_chosen;
++            while (pos > 0 && chosen_s[pos - 1] < s) {
++                if (pos < budget) {
++                    chosen[pos]   = chosen[pos - 1];
++                    chosen_s[pos] = chosen_s[pos - 1];
++                }
++                --pos;
++            }
++            if (pos < budget) {
++                chosen[pos]   = e;
++                chosen_s[pos] = s;
++                if (n_chosen < budget) ++n_chosen;
++            }
++        }
++
++        for (int i = 0; i < n_chosen; ++i) {
++            const int e = chosen[i];
++            int victim = lt.pre_lru.insert(e, true);
++            if (victim >= 0) {
++                lt.pre_lru.victims_this_step.set(victim);
++            }
++            lt.pending_prefetched.set(e);
++            if (counting) lt.prefetches_issued++;
++        }
++    }
++
++    if (n_chosen == 0) return 0;
++
++    std::vector<PrefetchRange> ranges;
++    if (g.circuit_map.base != nullptr) {
++        ranges.reserve((size_t) n_chosen);
++        for (int i = 0; i < n_chosen; ++i) {
++            if (const ExcpEntry * ent = g.circuit_map.get(target_layer, chosen[i])) {
++                ranges.push_back({ g.circuit_map.base + ent->offset, (size_t) ent->total_bytes });
++            }
++        }
++        const size_t merged = coalesce_adjacent_ranges(ranges);
++        if (merged > 0) g.total_ranges_merged.fetch_add(merged, std::memory_order_relaxed);
++    } else {
++        ranges.reserve((size_t) n_chosen * 3);
++        for (int i = 0; i < n_chosen; ++i) {
++            const size_t e = (size_t) chosen[i];
++            if (gate_base && gate_stride) ranges.push_back({ gate_base + e * gate_stride, gate_stride });
++            if (up_base   && up_stride)   ranges.push_back({ up_base   + e * up_stride,   up_stride   });
++            if (down_base && down_stride) ranges.push_back({ down_base + e * down_stride, down_stride });
++        }
++    }
++    submit_ranges(std::move(ranges));
++    return n_chosen;
++}
++
++void PrefetchEngine::submit_ranges(std::vector<PrefetchRange> && ranges) {
++    impl().submit(std::move(ranges));
++}
++
++void PrefetchEngine::print_stats() const {
++    impl().print_stats();
++}
++
++} // namespace exactor
+diff --git a/src/models/exactor-exdr.h b/src/models/exactor-exdr.h
+new file mode 100755
+index 0000000000..71008932a9
+--- /dev/null
++++ b/src/models/exactor-exdr.h
+@@ -0,0 +1,150 @@
++// EXACTOR EXDR v1 rule evaluator for distilled MoE routing.
++// Wire format: exactor-distill/src/exactor_distill/rules_format.py
++#pragma once
++#include <cstdint>
++#include <cstddef>
++#include <vector>
++
++namespace exactor {
++
++// catch-all rules injected by upgrade_rules_v2.py store
++// log(prior) - PRIOR_MARGIN as their weight
++constexpr float PRIOR_MARGIN = 20.0f;
++
++struct ExactorRule {
++    uint64_t pos_lo, pos_hi;
++    uint64_t neg_lo, neg_hi;
++    float    weight;
++    uint16_t expert_idx;
++    uint16_t _pad;
++    uint8_t  n_xor;
++    uint8_t  _rsv[7];
++};
++static_assert(sizeof(ExactorRule) == 48, "ExactorRule must be 48 bytes");
++
++struct ExactorXor {
++    uint64_t mask_lo, mask_hi;
++    uint8_t  parity;
++    uint8_t  _rsv[7];
++};
++static_assert(sizeof(ExactorXor) == 24, "ExactorXor must be 24 bytes");
++
++struct ExdrTable {
++    int n_bits = 0;
++    std::vector<ExactorRule> rules;
++    std::vector<ExactorXor>  xors;
++    std::vector<uint32_t>    xor_offsets;
++    // log(prior_e) recovered from catch-all rules, indexed by expert_idx
++    std::vector<float>       catch_w;
++
++    bool parse(const uint8_t * data, size_t len);
++};
++
++// scores[e] = max weight among satisfied rules (-inf if none)
++void route_scores(const ExdrTable & t,
++                  const float * hidden, int n_embd,
++                  const int32_t * dims, const float * thresholds,
++                  int n_experts, float * scores);
++
++// hybrid variant: catch-all rules are excluded from evaluation and instead
++// provide the baseline score log(prior_e); fired rules keep their log(w).
++// scores[e] = fired ? weight : log(prior_e)   (-inf if expert has neither)
++void route_scores_hybrid(const ExdrTable & t,
++                         const float * hidden, int n_embd,
++                         const int32_t * dims, const float * thresholds,
++                         int n_experts, float * scores);
++
++// cross-layer prefetch index evaluator:
++//   - When n_experts <= 64 (e.g. OLMoE, hybrid_128):
++//       lo = binarized hidden[dims[0..n_dims-1]] >= thresholds
++//       hi = exact 64-bit active expert bitmask of current layer
++//   - When n_experts > 64 (e.g. Qwen3-MoE 128 experts, emask_128):
++//       lo = active experts 0..63, hi = active experts 64..127
++// scores[e] = max Wilson confidence among firing islands for target expert e
++// in layer L+1 (0.0f if no island fires).
++void prefetch_scores_hybrid(const ExdrTable & t,
++                            const float * hidden, int n_embd,
++                            const int32_t * dims, const float * thresholds,
++                            int n_dims, uint64_t emask_lo, uint64_t emask_hi,
++                            int n_experts, float * scores);
++
++inline void prefetch_scores_hybrid(const ExdrTable & t,
++                                   const float * hidden, int n_embd,
++                                   const int32_t * dims, const float * thresholds,
++                                   int n_dims, uint64_t emask,
++                                   int n_experts, float * scores) {
++    prefetch_scores_hybrid(t, hidden, n_embd, dims, thresholds, n_dims,
++                           emask, 0ULL, n_experts, scores);
++}
++
++// detect whether blk.{L}.exactor.meta json declares `"mode": "prefetch"`
++bool is_prefetch_meta(const uint8_t * data, size_t len);
++
++// Load optional sidecar L{layer}.exdr from EXACTOR_PREFETCH_DIR (cached once).
++// Returns nullptr if not configured or file absent.
++const ExdrTable * sidecar_table_for(int layer_idx);
++
++// EXLT v1: 2-layer additive linear transition predictor (L, L-1 -> L+1).
++struct ExltTable {
++    int                  n_experts = 0;
++    int                  n_inputs  = 0;
++    float                scale     = 1.0f;
++    std::vector<float>   bias;
++    std::vector<int8_t>  weights;
++
++    bool parse(const uint8_t * data, size_t len);
++};
++
++const ExltTable * sidecar_exlt_for(int layer_idx);
++
++// Accumulate quantized linear scores into scores[0..n_experts-1] in [0, 1].
++// If accumulate_max is true, scores[e] = max(scores[e], exlt_p[e]); else overwrites.
++void exlt_scores(const ExltTable & t,
++                 const int32_t * cur_ids, int k_cur,
++                 const int32_t * prev_ids, int k_prev,
++                 float * scores, bool accumulate_max = false);
++
++struct PrefetchRange {
++    const void * addr;
++    size_t       len;
++};
++
++// Async OS virtual-memory prefetcher (PrefetchVirtualMemory on Windows,
++// posix_madvise WILLNEED on POSIX) + per-layer LRU/telemetry tracker.
++struct PrefetchEngine {
++    static PrefetchEngine & instance();
++
++    bool stats_enabled() const;
++
++    // Single-token decode path (n_tokens == 1):
++    //   1) on_layer_arrival updates resident LRU + telemetry for layer_idx
++    //   2) schedule_prefetch selects up to budget missing experts for target_layer
++    //      and enqueues async OS prefetch for their tensor byte slices.
++    void on_layer_arrival(int layer_idx, const int32_t * true_experts, int k);
++
++    int schedule_prefetch(int target_layer,
++                          const float * scores, int n_experts,
++                          const uint8_t * gate_base, size_t gate_stride,
++                          const uint8_t * up_base,   size_t up_stride,
++                          const uint8_t * down_base, size_t down_stride,
++                          double eval_us);
++
++    // Batched path (n_tokens > 1, e.g. prefill / perplexity):
++    //   - record_batch_predictions saves per-token scores for telemetry replay
++    //     and immediately issues one coalesced async OS prefetch for target_layer.
++    //   - on_batch_arrival replays exact token-by-token LRU + prefetch accounting.
++    void record_batch_predictions(int target_layer,
++                                  const float * scores_flat, int n_tokens, int n_experts,
++                                  const uint8_t * gate_base, size_t gate_stride,
++                                  const uint8_t * up_base,   size_t up_stride,
++                                  const uint8_t * down_base, size_t down_stride,
++                                  double eval_us);
++
++    void on_batch_arrival(int layer_idx, const int32_t * true_experts_flat,
++                          int n_tokens, int k);
++
++    void submit_ranges(std::vector<PrefetchRange> && ranges);
++    void print_stats() const;
++};
++
++} // namespace exactor
+diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
+old mode 100644
+new mode 100755
+index ce7144a229..b961e7ac45
+--- a/src/models/qwen3moe.cpp
++++ b/src/models/qwen3moe.cpp
+@@ -1,4 +1,203 @@
+ #include "models.h"
++#include "exactor-exdr.h"
++#include "ggml-backend.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++struct Qwen3PrefetchCtx {
++    int                 layer_idx = 0;
++    int                 n_expert  = 128;
++    const ggml_tensor * next_gate = nullptr;
++    const ggml_tensor * next_up   = nullptr;
++    const ggml_tensor * next_down = nullptr;
++};
++
++std::mutex g_q3_mu;
++std::unordered_map<const void *, std::unique_ptr<Qwen3PrefetchCtx>> g_q3_cache;
++
++const Qwen3PrefetchCtx * q3_ctx_for(const llama_layer & cur_layer,
++                                    int il, int n_layer, int n_expert,
++                                    const llama_layer * next_layer) {
++    const void * key = (const void *) &cur_layer;
++    {
++        std::lock_guard<std::mutex> lk(g_q3_mu);
++        auto it = g_q3_cache.find(key);
++        if (it != g_q3_cache.end()) return it->second.get();
++    }
++    auto ctx = std::make_unique<Qwen3PrefetchCtx>();
++    ctx->layer_idx = il;
++    ctx->n_expert  = n_expert;
++    if (next_layer != nullptr && il + 1 < n_layer) {
++        ctx->next_gate = next_layer->ffn_gate_exps;
++        ctx->next_up   = next_layer->ffn_up_exps;
++        ctx->next_down = next_layer->ffn_down_exps;
++    }
++    std::lock_guard<std::mutex> lk(g_q3_mu);
++    auto res = g_q3_cache.emplace(key, std::move(ctx));
++    return res.first->second.get();
++}
++
++static inline const uint8_t * q3_host_base(const ggml_tensor * t, size_t & stride_out) {
++    stride_out = 0;
++    if (!t || !t->data) return nullptr;
++    if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) return nullptr;
++    stride_out = (size_t) t->nb[2];
++    return (const uint8_t *) t->data;
++}
++
++void exactor_qwen3_prefetch_fun(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(nth);
++    if (ith != 0) return;
++
++    const ggml_tensor * sel_t = dst->src[0];
++    const ggml_tensor * cur_t = dst->src[1];
++    GGML_ASSERT(sel_t->type == GGML_TYPE_I32);
++    GGML_ASSERT(cur_t->type == GGML_TYPE_F32);
++    if (dst->data) {
++        ((int32_t *) dst->data)[0] = 0;
++    }
++
++    const auto * pctx = reinterpret_cast<const Qwen3PrefetchCtx *>(userdata);
++    if (!pctx) return;
++
++    const int64_t  k        = sel_t->ne[0];
++    const int64_t  n_tokens = sel_t->ne[1];
++    const size_t   nb0      = sel_t->nb[0];
++    const size_t   nb1      = sel_t->nb[1];
++    const uint8_t * sel_raw = (const uint8_t *) sel_t->data;
++    const float   * cur     = (const float   *) cur_t->data;
++
++    // ggml_argsort_top_k returns a non-contiguous view (nb1 = n_expert * sizeof(int32_t)).
++    // Pack into a contiguous [n_tokens, k] buffer whenever strided so dump, telemetry, and
++    // batched prefetch read true top-k expert IDs instead of discarded ranks k..n_expert-1.
++    std::vector<int32_t> sel_contig;
++    const int32_t * sel = (const int32_t *) sel_raw;
++    if (n_tokens > 1 && (nb0 != sizeof(int32_t) || nb1 != (size_t) k * sizeof(int32_t))) {
++        sel_contig.resize((size_t) k * (size_t) n_tokens);
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            const uint8_t * row_bytes = sel_raw + (size_t) t * nb1;
++            for (int64_t j = 0; j < k; ++j) {
++                sel_contig[(size_t) t * (size_t) k + (size_t) j] =
++                    *(const int32_t *) (row_bytes + (size_t) j * nb0);
++            }
++        }
++        sel = sel_contig.data();
++    }
++
++    auto & engine = exactor::PrefetchEngine::instance();
++
++    // Optional routing-only dump for sidecar index training (no huge hidden dump needed)
++    static const char * dump_dir = std::getenv("EXACTOR_DUMP_DIR");
++    if (dump_dir != nullptr && dump_dir[0] != '\0') {
++        static std::mutex g_q3_dump_mu;
++        std::lock_guard<std::mutex> lk(g_q3_dump_mu);
++        char ipath[512];
++        std::snprintf(ipath, sizeof(ipath), "%s/cap_L%d_topk_ids.raw", dump_dir, pctx->layer_idx);
++        if (FILE * fi = std::fopen(ipath, "ab")) {
++            std::vector<int8_t> i8((size_t) k * (size_t) n_tokens);
++            for (size_t idx = 0; idx < i8.size(); ++idx) {
++                i8[idx] = (int8_t) sel[idx];
++            }
++            std::fwrite(i8.data(), sizeof(int8_t), i8.size(), fi);
++            std::fclose(fi);
++        }
++    }
++
++    if (pctx->layer_idx > 0) {
++        if (n_tokens == 1) {
++            engine.on_layer_arrival(pctx->layer_idx, sel, (int) k);
++        } else {
++            engine.on_batch_arrival(pctx->layer_idx, sel, (int) n_tokens, (int) k);
++        }
++    }
++
++    const char * no_exdr_env = std::getenv("EXACTOR_DISABLE_EXDR");
++    const bool use_exdr = (no_exdr_env == nullptr || std::atoi(no_exdr_env) == 0);
++    const exactor::ExdrTable * tab  = use_exdr ? exactor::sidecar_table_for(pctx->layer_idx) : nullptr;
++    const exactor::ExltTable * exlt = exactor::sidecar_exlt_for(pctx->layer_idx);
++    if ((!tab && !exlt) || !pctx->next_gate) return;
++
++    // Store last_ids per layer so L -> L+1 can evaluate 2-layer EXLT(L, L-1)
++    static std::mutex g_prev_mu;
++    static std::vector<int32_t> g_prev_ids[128];
++    std::vector<int32_t> prev_copy;
++    {
++        std::lock_guard<std::mutex> lk(g_prev_mu);
++        if (pctx->layer_idx >= 0 && pctx->layer_idx < 128) {
++            g_prev_ids[pctx->layer_idx].assign(sel, sel + (size_t) k * (size_t) n_tokens);
++            if (pctx->layer_idx > 0 && g_prev_ids[pctx->layer_idx - 1].size() == (size_t) k * (size_t) n_tokens) {
++                prev_copy = g_prev_ids[pctx->layer_idx - 1];
++            }
++        }
++    }
++
++    const int n_exp = pctx->n_expert < 128 ? pctx->n_expert : 128;
++    size_t gate_s = 0, up_s = 0, down_s = 0;
++    const uint8_t * gate_b = q3_host_base(pctx->next_gate, gate_s);
++    const uint8_t * up_b   = q3_host_base(pctx->next_up,   up_s);
++    const uint8_t * down_b = q3_host_base(pctx->next_down, down_s);
++
++    const auto t0 = std::chrono::steady_clock::now();
++    if (n_tokens == 1) {
++        uint64_t emask_lo = 0, emask_hi = 0;
++        for (int64_t j = 0; j < k; ++j) {
++            const int32_t e = sel[j];
++            if (e >= 0 && e < 64)       emask_lo |= (1ULL << e);
++            else if (e >= 64 && e < 128) emask_hi |= (1ULL << (e - 64));
++        }
++        float scores[128] = {};
++        if (tab) {
++            exactor::prefetch_scores_hybrid(*tab, cur, 0, nullptr, nullptr, 0,
++                                            emask_lo, emask_hi, n_exp, scores);
++        }
++        if (exlt) {
++            const int32_t * prev_ptr = prev_copy.empty() ? nullptr : prev_copy.data();
++            exactor::exlt_scores(*exlt, sel, (int) k, prev_ptr, prev_ptr ? (int) k : 0,
++                                 scores, /*accumulate_max=*/tab != nullptr);
++        }
++        const double us = std::chrono::duration<double, std::micro>(
++            std::chrono::steady_clock::now() - t0).count();
++        engine.schedule_prefetch(pctx->layer_idx + 1, scores, n_exp,
++                                 gate_b, gate_s, up_b, up_s, down_b, down_s, us);
++    } else {
++        std::vector<float> scores_all((size_t) n_tokens * (size_t) n_exp);
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            uint64_t emask_lo = 0, emask_hi = 0;
++            const int32_t * row_sel = sel + t * k;
++            for (int64_t j = 0; j < k; ++j) {
++                const int32_t e = row_sel[j];
++                if (e >= 0 && e < 64)        emask_lo |= (1ULL << e);
++                else if (e >= 64 && e < 128) emask_hi |= (1ULL << (e - 64));
++            }
++            float * dst_row = scores_all.data() + (size_t) t * (size_t) n_exp;
++            if (tab) {
++                exactor::prefetch_scores_hybrid(*tab, cur, 0, nullptr, nullptr, 0,
++                                                emask_lo, emask_hi, n_exp, dst_row);
++            }
++            if (exlt) {
++                const int32_t * prev_row = prev_copy.empty() ? nullptr : (prev_copy.data() + (size_t) t * (size_t) k);
++                exactor::exlt_scores(*exlt, row_sel, (int) k, prev_row, prev_row ? (int) k : 0,
++                                     dst_row, /*accumulate_max=*/tab != nullptr);
++            }
++        }
++        const double us = std::chrono::duration<double, std::micro>(
++            std::chrono::steady_clock::now() - t0).count();
++        engine.record_batch_predictions(pctx->layer_idx + 1, scores_all.data(),
++                                        (int) n_tokens, n_exp,
++                                        gate_b, gate_s, up_b, up_s, down_b, down_s, us);
++    }
++}
++
++} // namespace
+ 
+ void llama_model_qwen3moe::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
+@@ -125,6 +324,41 @@ llama_model_qwen3moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                 LLM_NORM_RMS, il);
+         cb(cur, "ffn_norm", il);
+ 
++        const bool exactor_dump = []() -> bool {
++            const char * dump = std::getenv("EXACTOR_DUMP_DIR");
++            return dump != nullptr && dump[0] != '\0';
++        }();
++        const bool exactor_prefetch = []() -> bool {
++            const char * m = std::getenv("EXACTOR_MODE");
++            if (m != nullptr && std::strcmp(m, "prefetch") == 0) return true;
++            const char * d = std::getenv("EXACTOR_PREFETCH_DIR");
++            return d != nullptr && d[0] != '\0';
++        }();
++        // When GPU VRAM moe_cache is active (and not dumping), llama_moe_cache drives
++        // Exactor RAM->VRAM prefetch natively without forcing a CPU graph split per layer.
++        const bool use_cpu_exactor_node = exactor_dump || (exactor_prefetch && moe_cache == nullptr);
++
++        ggml_tensor * probs_in            = nullptr;
++        ggml_tensor * selected_experts_in = nullptr;
++        if (use_cpu_exactor_node) {
++            ggml_tensor * neural_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
++            cb(neural_logits, "ffn_moe_logits", il);
++            ggml_tensor * probs   = ggml_soft_max(ctx0, neural_logits);
++            ggml_tensor * sel_exp = ggml_argsort_top_k(ctx0, probs, n_expert_used);
++
++            ggml_tensor * p_args[2] = { sel_exp, cur };
++            const llama_layer * next_l = (il + 1 < n_layer) ? &model.layers[il + 1] : nullptr;
++            const Qwen3PrefetchCtx * pctx = q3_ctx_for(
++                    model.layers[il], il, (int) n_layer, (int) n_expert, next_l);
++            ggml_tensor * pre_node = ggml_custom_4d(ctx0, GGML_TYPE_I32,
++                    1, 1, 1, 1,
++                    p_args, 2, exactor_qwen3_prefetch_fun,
++                    1, (void *) pctx);
++            ggml_build_forward_expand(gf, pre_node);
++            probs_in = neural_logits;
++            selected_experts_in = sel_exp;
++        }
++
+         ggml_tensor * moe_out =
+             build_moe_ffn(cur,
+                     model.layers[il].ffn_gate_inp,
+@@ -137,10 +371,11 @@ llama_model_qwen3moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                     hparams.expert_weights_scale,
+                     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                     il,
+-                    nullptr, nullptr,
++                    probs_in, nullptr,
+                     model.layers[il].ffn_up_exps_s,
+                     model.layers[il].ffn_gate_exps_s,
+-                    model.layers[il].ffn_down_exps_s);
++                    model.layers[il].ffn_down_exps_s,
++                    selected_experts_in);
+         cb(moe_out, "ffn_moe_out", il);
+         cur = moe_out;
+ 

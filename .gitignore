@@ -1,0 +1,21 @@
+# Python / venv
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Large model weights & runtime captures
+models/
+llama.cpp/
+work/retrain_cap/
+*.gguf
+*.excp
+*.raw
+*.f32
+*.npy
+
+# Backups & Windows metadata
+sidecars/*.old_corrupted/
+*:Zone.Identifier
+.DS_Store
