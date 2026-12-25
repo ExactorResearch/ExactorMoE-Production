@@ -33,6 +33,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Detect system RAM early so auto-detect picks the largest model that fits in RAM
+
 # Auto-detect GGUF in models/ if not specified (prefer largest model that fits in system RAM)
 if [ -z "$MODEL" ]; then
   BEST_FIT=""
